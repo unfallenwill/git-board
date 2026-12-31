@@ -246,9 +246,17 @@ npm pack                       # Rebuild and create the npm tarball
 
 ### Ergonomics evaluation (proxy and real-model)
 
-Two scripts compare an older build against the current build. Run both after building the current branch.
+Three scripts compare an older build against the current build. Run them after building the current branch.
 
-#### 1. Deterministic proxy (`scripts/ergonomics.mjs`)
+#### 1. Cross-version protocol compatibility (`scripts/check-v1.mjs`)
+
+Before comparing ergonomics, verify protocol invariants between the two builds with [scripts/check-v1.mjs](scripts/check-v1.mjs) (contributed by Alice). It runs real CLI commands across two temporary clones in both directions (baseline writes -> candidate rebuilds/replays/retries; candidate writes including uppercase SHA normalization -> baseline rebuilds/dedups), checks cursor preservation across SQLite rebuilds, claim ownership transfer, completion patches, and verifies exact replay/idempotency with no duplicate writes.
+
+```sh
+node scripts/check-v1.mjs "$base/dist/index.mjs" dist/index.mjs
+```
+
+#### 2. Deterministic proxy (`scripts/ergonomics.mjs`)
 
 ```sh
 base=$(mktemp -d)
@@ -270,7 +278,7 @@ The script runs the **same six scenarios and the same recovery policy** against 
 
 Reported metrics: scenario completion rate, first-call success rate (first CLI call in each scenario), mean tool calls per scenario (both overall and for completed scenarios), per-call success rate, recovery rate per scenario with errors, recovery rate on the very next call after an error, and mean response bytes (plus a rough bytes/4 token estimate). `--help` schema lookups are reported separately and included in `totalCallsIncludingLookups`. These figures measure a fixed scripted policy, not a live model.
 
-#### 2. Real-model comparison (`scripts/model-eval.mjs`)
+#### 3. Real-model comparison (`scripts/model-eval.mjs`)
 
 ```sh
 node scripts/model-eval.mjs "$base/dist/index.mjs" dist/index.mjs --runs=3
