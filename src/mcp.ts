@@ -59,6 +59,8 @@ export async function serve(invoke: Invoke) {
     if (method === 'server/discover')
       return complete({
         supportedVersions: [version],
+        ttlMs: 0,
+        cacheScope: 'private',
         capabilities: { tools: {} },
       })
     if (method === 'ping') return complete({})

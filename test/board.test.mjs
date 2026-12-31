@@ -271,6 +271,8 @@ test('modern stdio accepts self-contained requests and rejects missing metadata'
     git(a, 'config', '--local', 'board.agent'),
   )
   assert.deepEqual(replies[1].result.supportedVersions, ['2026-07-28'])
+  assert.equal(replies[1].result.ttlMs, 0)
+  assert.equal(replies[1].result.cacheScope, 'private')
   assert.equal(replies[2].result.tools.length, 7)
   assert.equal(replies[3].error.code, -32602)
   assert.equal(replies[4].error.code, -32022)
