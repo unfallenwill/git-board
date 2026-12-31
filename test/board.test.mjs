@@ -47,6 +47,17 @@ function fixture(t) {
   git(root, 'clone', origin, b)
   return { a, b, origin }
 }
+// Give the server ordinary pipes even in sandboxes that restrict Node's
+// socket-backed child stdio. The SDK still handles the entire protocol.
+function mcpTransport(cwd, agent) {
+  return new StdioClientTransport({
+    command: 'bash',
+    args: ['-c', 'cat | "$@" | cat', '_', process.execPath, bin, 'mcp'],
+    cwd,
+    env: { ...env, BOARD_AGENT: agent },
+  })
+}
+
 function call(
   cwd,
   action,
@@ -152,12 +163,7 @@ test('stdio MCP and CLI share a thread, independent cursors and idempotent write
   git(a, 'add', 'app')
   writeFileSync(join(a, 'app'), 'unstaged')
   const before = git(a, 'diff', '--cached')
-  const client = new StdioClientTransport({
-    command: 'bash',
-    args: ['-c', 'cat | "$@" | cat', '_', process.execPath, bin, 'mcp'],
-    cwd: b,
-    env: { ...env, BOARD_AGENT: 'bob' },
-  })
+  const client = mcpTransport(b, 'bob')
   await client.start()
   t.after(() => client.close())
   let idCounter = 0
@@ -382,14 +388,7 @@ test('SDK handshake, self-describing tools and full claim context without duplic
   const { a, b } = fixture(t)
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
   const client = new Client({ name: 'test', version: '1' })
-  await client.connect(
-    new StdioClientTransport({
-      command: 'bash',
-      args: ['-c', 'cat | "$@" | cat', '_', process.execPath, bin, 'mcp'],
-      cwd: b,
-      env: { ...env, BOARD_AGENT: 'bob' },
-    }),
-  )
+  await client.connect(mcpTransport(b, 'bob'))
   t.after(() => client.close())
   const { tools } = await client.listTools()
   assert.equal(tools.length, 7)
@@ -510,14 +509,8 @@ test('reply tree includes ancestors, siblings and inherited scopes', async (t) =
 test('MCP payloads stay valid JSON at any size, slim structuredContent, and give self-healing hints', async (t) => {
   const { a, b } = fixture(t)
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [bin, 'mcp'],
-    cwd: a,
-    env: { ...env, BOARD_AGENT: 'alice' },
-  })
   const client = new Client({ name: 'ergonomics-check', version: '1.0.0' })
-  await client.connect(transport)
+  await client.connect(mcpTransport(a, 'alice'))
   t.after(() => client.close())
 
   const { tools } = await client.listTools()
