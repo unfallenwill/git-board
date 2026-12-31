@@ -191,6 +191,24 @@ if (outText) {
   const rr = runProxy(revBin, [5])
   assert.equal(rr.summary.completed, 0)
   assert.ok(rr.scenarios[0].failedOriginChecks.includes('gtSearchOrderNewestFirst'))
+
+  // Truncating only verification (not text) is also caught against origin data.
+  const verifBin = makeFaultyWrapper(
+    dir,
+    'truncate-verification',
+    `
+if (op === 'complete' && outText) {
+  try {
+    const o = JSON.parse(outText)
+    if (o.event && o.event.data && o.event.data.verification) o.event.data.verification = o.event.data.verification.slice(0, 3)
+    respond(o)
+  } catch {}
+}
+`,
+  )
+  const rv = runProxy(verifBin, [3])
+  assert.equal(rv.summary.completed, 0)
+  assert.ok(rv.scenarios[0].failedOriginChecks.includes('gtEveryReportedWritePersistedOnOrigin'))
 })
 
 test('proxy ergonomics reports missing error-contract hints and INVALID errors separately', (t) => {

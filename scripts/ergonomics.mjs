@@ -513,7 +513,10 @@ function runScenario(id, name, fn) {
   const writeChecks = []
   for (const w of okWrites) {
     const landed = w.event?.id ? evidence.replay.byId.get(w.event.id) : undefined
-    writeChecks.push(Boolean(landed && landed.agent === w.agent && landed.action === w.action))
+    const dataOk = landed && ['text', 'verification', 'scope', 'replyTo', 'commit', 'claim', 'kind', 'to'].every((k) =>
+      (landed.data?.[k] ?? undefined) === (w.event?.data?.[k] ?? undefined),
+    )
+    writeChecks.push(Boolean(landed && landed.agent === w.agent && landed.action === w.action && dataOk))
   }
   gcheck('gtEveryReportedWritePersistedOnOrigin', okWrites.length > 0 && writeChecks.every(Boolean))
   const reportedWriteIds = new Set(okWrites.map((w) => w.event?.id).filter(Boolean))
@@ -531,8 +534,10 @@ function runScenario(id, name, fn) {
     const dRet = item.data ?? {}
     if (item.agent !== orig.agent || item.action !== orig.action) return false
     if (typeof dOrig.text === 'string' && dRet.text !== dOrig.text) return false
-    if (dOrig.replyTo !== undefined && dRet.replyTo !== dOrig.replyTo) return false
-    if (dOrig.scope !== undefined && dRet.scope !== dOrig.scope) return false
+    for (const key of ['replyTo', 'scope', 'kind', 'to', 'commit', 'claim', 'verification']) {
+      if (key in dOrig && dRet[key] !== dOrig[key]) return false
+      if (!(key in dOrig) && dRet[key] !== undefined) return false
+    }
     return true
   }
   const readOrderOk = returnedLists
