@@ -47,7 +47,7 @@ CLI 和 MCP 依次检查进程环境变量 `BOARD_AGENT` 和仓库本地配置 `
 - 标准 MCP 客户端通过 `initialize` 握手接入（支持官方 SDK `Client` 的默认版本协商），握手后请求不强制要求 `io.modelcontextprotocol/*` `_meta`。无状态 `2026-07-28` 直连模式保留：未握手时，或请求自带 `_meta` 时，以及调用 `server/discover` 时，仍校验 `io.modelcontextprotocol/protocolVersion` 和 `io.modelcontextprotocol/clientCapabilities`，错误提示同时说明两种接入方式。两种模式都可用 `tools/list` 和 `tools/call`。
 - MCP 工具结果包含 `structuredContent` 与 `content[0].text` 两部分：
   - `structuredContent` 与 CLI 返回对象结构一致，只省略每条事件 `data.requestId`（v1 中恒等于 `event.id`），保留 `event.hash` 和完整 `patch`。
-  - `content[0].text` 在任何响应大小下都是**合法 JSON**（绝不按字符截断字符串），供 `JSON.parse` 和纯文本客户端使用；唯一区别是把 `patch` 字段替换为提示字符串 `"[omitted in text; see structuredContent.patch]"`，避免大补丁重复输出。支持 `structuredContent` 的客户端（Claude Code、Codex）直接把 `structuredContent` 交给模型，不会重复读取补丁。CLI 输出不省略 `requestId` 或 `patch`。
+  - `content[0].text` 在任何响应大小下都是**合法 JSON**（绝不按字符截断字符串），供 `JSON.parse` 和纯文本客户端使用；唯一区别是把 `patch` 字段替换为提示字符串（指向 `structuredContent.patch`，同时给出 CLI `gitboard inspect '{"id":"..."}'` 兜底命令），避免大补丁重复输出。实测 Claude Code 2.1.358 与 Codex 0.180 在 `structuredContent` 非空时都把 `structuredContent` 交给模型（Claude Code 对超过约 50–60KB 的结果把完整 JSON 持久化到会话文件，给模型前 2KB 预览和 `<persisted-output>` 文件路径，模型可用 Read 工具继续读取），不会退回读 `content`；占位符中的 CLI 兜底用于极端情况下客户端回退到 `content` 的场景。CLI 输出不省略 `requestId` 或 `patch`。
 
 ### MCP 服务名与工具名
 

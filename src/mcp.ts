@@ -151,11 +151,15 @@ export async function serve(invoke: Invoke) {
     )
     const result = await call
     // Clients that support structured output (Claude Code, Codex) feed
-    // structuredContent to the model. Keep content[0].text as valid JSON at
-    // all sizes (never slice JSON strings) and omit only large patches so
-    // text-only consumers and JSON.parse callers stay safe.
+    // structuredContent to the model (Claude Code persists oversized results
+    // to a file and previews the first 2KB). Keep content[0].text valid JSON
+    // at all sizes (never slice JSON strings) and omit only large patches,
+    // pointing to both structuredContent and the CLI fallback in case a
+    // client falls back to content.
     const text = JSON.stringify(result, (key, value) =>
-      key === 'patch' ? '[omitted in text; see structuredContent.patch]' : value,
+      key === 'patch'
+        ? '[patch omitted here to avoid duplication; read structuredContent.patch, or run CLI: gitboard inspect \'{"id":"<event.id>"}\' ]'
+        : value,
     )
     return complete({
       isError: !result.ok,

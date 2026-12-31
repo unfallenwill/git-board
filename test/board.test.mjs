@@ -627,6 +627,7 @@ test('MCP payloads stay valid JSON at any size, slim structuredContent, and give
     (await client.callTool({ name: 'board_inspect', arguments: { id: done.event.id } })).content[0].text,
   )
   assert.match(fromDoneText.patch, /structuredContent\.patch/)
+  assert.match(fromDoneText.patch, /gitboard inspect/)
 })
 
 test('legacy v1 events without new fields replay cleanly and keep exact idempotent comparisons', async (t) => {
