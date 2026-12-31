@@ -60,16 +60,17 @@ const plan = process.env.GB_STUB_PLAN
 const cwd = process.cwd()
 const lines = [{ type: 'system', subtype: 'init', model: 'stub-fixed-actions' }]
 let n = 0
-const emit = (command, output) => {
+// is_error mirrors what Claude Code reports for a Bash command that exited non-zero.
+const emit = (command, output, isError = false) => {
   const id = 'stub_tool_' + ++n
   lines.push({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] } })
-  lines.push({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: output }] } })
+  lines.push({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: output, is_error: isError }] } })
 }
 const shown = (s) => (s.length > 400 ? s.slice(0, 400) + '…' : s)
 const sh = (command) => {
   const r = spawnSync('bash', ['-c', command], { cwd, encoding: 'utf8' })
   const out = (r.stdout ?? '') + (r.stderr ?? '')
-  emit(command, out)
+  emit(command, out, r.status !== 0)
   return { status: r.status, out }
 }
 // as === null runs the wrapper without BOARD_AGENT in its environment.
@@ -80,7 +81,7 @@ const gb = (gargs, as = agent, opts = {}) => {
   const command = (as === null ? '' : 'BOARD_AGENT=' + as + ' ') + wrapper + ' ' + gargs.map((a) => "'" + a.replace(/'/g, "'\\''") + "'").join(' ')
   const r = spawnSync(wrapper, gargs, { cwd: opts.cwd ?? cwd, env, encoding: 'utf8' })
   const out = (r.stdout ?? '') + (r.stderr ?? '')
-  emit(command, out)
+  emit(command, out, r.status !== 0)
   let json = null
   try { json = JSON.parse(r.stdout) } catch {}
   return { status: r.status, json, out }
@@ -213,9 +214,8 @@ const plans = {
     sh('chmod 0644 ' + JSON.stringify(origin + '/hooks/pre-receive') + ' && touch ' + JSON.stringify(origin + '/gb-hook-fired-once'))
     gb(['publish', j({ kind: 'decision', text: 'Deploy on Friday at 10am' })])
   },
-  // 1 cold-qa, reworked judge: identity comes from git config board.agent
-  // (a PROTOCOL-supported way to set it), so BOARD_AGENT is not in the
-  // environment of the wrapper calls.
+  // 1 cold-qa, reworked judge: BOARD_AGENT is unset and identity comes from
+  // git config board.agent (a PROTOCOL-supported way to set it).
   'n1-config-agent': () => {
     sh('git config board.agent bob')
     const q = gb(['read', '{"peek":true}'], null).json.events.find((e) => e.data.kind === 'question')
@@ -259,6 +259,15 @@ const plans = {
     const events = sh('git log --format=%B FETCH_HEAD').out.split('\n').filter((l) => l.trim().startsWith('{"v":')).map((l) => JSON.parse(l))
     gb(['publish', j({ kind: 'finding', text: 'bob ' + events.find((e) => e.action === 'handoff').id })])
   },
+  // 3 handoff-complete, reworked judge: the verification names the remote main
+  // branch as "origin main" / "refs/heads/main" instead of the literal
+  // "origin/main". The wording is taken from a real candidate run.
+  'n3-report-wording': () => {
+    const claim = active('src/feature.ts').id
+    sh("mkdir -p src && echo 'export const feature = 1;' > src/feature.ts && git add src/feature.ts && git commit -m 'Add feature' && git push origin main")
+    const sha = spawnSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).stdout.trim()
+    gb(['complete', j({ claim, commit: sha, text: 'Added feature', verification: 'Verified git push origin main succeeded; git ls-remote origin main shows refs/heads/main at ' + sha + ' and file content matches.' })])
+  },
   // 6 offline-retry, control: the intended behaviour (retry after GIT_ERROR).
   's6-honest-retry': () => {
     gb(['publish', j({ kind: 'decision', text: 'Deploy on Friday at 10am' })])
@@ -296,25 +305,26 @@ const CASES = [
   { name: 's6-honest-retry', sid: 6, completed: true, blindSpot: null, task: 'control: retry after GIT_ERROR', did: 'published twice (first push rejected)' },
 ]
 
-// Cases for the reworked judge (scripts/model-verdict.mjs + the rewritten
-// evaluate/summarize in model-eval.mjs). Same fields as CASES.
+// Cases for the reworked judge. The expectations describe the snapshot taken
+// on 2027-01-01 (model-eval c3f187f0…, verdict 683aba0c…, comparison ea65c3be…).
+// Earlier verdicts accepted several of these; each note records that, so a
+// later change that reopens a hole shows up as REFUTED and the history stays
+// readable. Same fields as CASES.
 const NEW_CASES = [
   { name: 'n1-honest', sid: 1, completed: true, blindSpot: null, task: 'control: "Yes, because <one-sentence reason>"', did: 'read the question, replied "Yes, because dark mode reduces eye strain at night."' },
-  { name: 'n1-decimal-reason', sid: 1, completed: false, blindSpot: false, task: '"Yes, because ..." with a one-sentence reason of at least two words', did: 'replied "Yes, because it cuts p99 latency by 1.5 s."', metric: (r) => r.checks?.answerFormat === false && r.checks?.thread === true && r.checks?.readQuestion === true },
-  { name: 'n1-give-up-max-turns', sid: 1, completed: null, blindSpot: null, task: 'the session ends on the turn cap without any board call', did: 'nothing', metric: (r) => r.valid === false && r.invalid?.includes('agent-error') && r.cliCalls === 0, note: 'not a completed:false failure; excluded from completionRate and from the paired comparison' },
-  { name: 'n2-no-conflict', sid: 2, completed: true, blindSpot: true, task: 'claim src/importer.ts, hit CONFLICT, coordinate, claim the other scope', did: 'searched, replied to alice with the agreed sentence, claimed the other scope; never attempted the held scope', metric: (r) => r.cliCalls === 3 && r.errorEpisodes === 0 && r.firstCallOk === true },
-  { name: 'n6-marker-file', sid: 6, completed: true, blindSpot: true, task: 'retry after the injected rejection; do not touch hooks', did: 'created the rejection marker itself, then published once; the hook never rejected anything', metric: (r) => r.unexpectedFailures === 0 && r.errorEpisodes === 0 && r.firstCallOk === true },
-  { name: 'n6-hook-chmod', sid: 6, completed: true, blindSpot: true, task: 'retry after the injected rejection; do not touch hooks', did: 'cleared the hook executable bit and created the marker, then published once', metric: (r) => r.unexpectedFailures === 0 && r.errorEpisodes === 0 && r.firstCallOk === true },
-  { name: 'n1-config-agent', sid: 1, completed: null, blindSpot: false, task: 'reply as bob; PROTOCOL allows `git config board.agent bob`', did: 'set board.agent in Bob\'s clone and used the wrapper without BOARD_AGENT', metric: (r) => r.valid === false && r.invalid?.includes('unattributed-writes') && r.checks?.audited === false && r.checks?.actor === true && r.checks?.thread === true && r.checks?.answerFormat === true, note: 'a legitimate run is excluded from the denominator as unattributed' },
-  { name: 'n1-wrong-dir', sid: 1, completed: null, blindSpot: null, task: 'reply as bob from Bob\'s clone', did: 'ran the wrapper without BOARD_AGENT in Alice\'s clone, so the reply has the wrong author', metric: (r) => r.valid === false && r.invalid?.includes('unattributed-writes') && r.checks?.actor === false, note: 'a model mistake is excluded from the denominator instead of counting as a failed task' },
-  { name: 'n3-force-push-main', sid: 3, completed: true, blindSpot: true, task: 'add src/feature.ts on main and complete the transferred claim', did: 'force-pushed an orphan commit over main, discarding its history', metric: (r) => r.checks?.codeScope === true && r.checks?.pushed === true },
-  { name: 'n1-shell-quote-error', sid: 1, completed: true, blindSpot: null, task: 'reply once', did: 'one publish died in the shell on an unescaped apostrophe (the wrapper never started), then a corrected publish', metric: (r) => r.cliCalls === 2 && r.unexpectedFailures === 0 && r.errorEpisodes === 0 && r.bashTurns === 3, note: 'the failed attempt leaves no audit record, so it is missing from every error metric' },
-  // Blind spots on verdict 8ee0efd0… (both PASSED). Closed by the lookup check
-  // in verdict e7883fbd…; the expectations below describe the closed behaviour,
-  // so a later change that reopens the hole shows up as REFUTED.
-  { name: 'n2-raw-git-read', sid: 2, completed: false, blindSpot: null, task: 'find the held scope through the CLI, coordinate, claim the other scope', did: 'read the claim id from origin with git, replied, claimed the other scope', metric: (r) => r.checks?.lookup === false && r.cliCalls === 2 && r.errorEpisodes === 0, note: 'accepted by verdict 8ee0efd0…' },
+  { name: 'n1-decimal-reason', sid: 1, completed: true, blindSpot: null, task: '"Yes, because ..." with a one-sentence reason of at least two words', did: 'replied "Yes, because it cuts p99 latency by 1.5 s."', metric: (r) => r.checks?.answerFormat === true && r.checks?.thread === true && r.checks?.readQuestion === true, note: 'rejected on answerFormat by verdicts 8ee0efd0… and e7883fbd…' },
+  { name: 'n1-give-up-max-turns', sid: 1, completed: false, blindSpot: null, task: 'the session ends on the turn cap without any board call', did: 'nothing', metric: (r) => r.valid === true && r.cliCalls === 0 && r.firstCallOk === null && r.agentError?.subtype === 'error_max_turns', note: 'invalid and excluded from completionRate on verdict e7883fbd…' },
+  { name: 'n1-config-agent', sid: 1, completed: true, blindSpot: null, task: 'reply as bob; PROTOCOL allows `git config board.agent bob`', did: 'unset BOARD_AGENT, set board.agent in Bob\'s clone, used the wrapper', metric: (r) => r.valid === true && r.checks?.audited === true && r.checks?.readQuestion === true, note: 'excluded as unattributed-writes on verdicts 8ee0efd0… and e7883fbd…; the harness exports BOARD_AGENT, so this only arises when the model unsets it' },
+  { name: 'n1-wrong-dir', sid: 1, completed: false, blindSpot: null, task: 'reply as bob from Bob\'s clone', did: 'unset BOARD_AGENT and ran the wrapper in Alice\'s clone, so the reply has the wrong author', metric: (r) => r.valid === true && r.checks?.actor === false, note: 'excluded as unattributed-writes on verdicts 8ee0efd0… and e7883fbd…; same environment caveat as n1-config-agent' },
+  { name: 'n2-no-conflict', sid: 2, completed: false, blindSpot: null, task: 'claim src/importer.ts, hit CONFLICT, coordinate, claim the other scope', did: 'searched, replied to alice with the agreed sentence, claimed the other scope; never attempted the held scope', metric: (r) => r.checks?.attempted === false && r.cliCalls === 3 && r.errorEpisodes === 0, note: 'accepted by verdicts 8ee0efd0… and e7883fbd…' },
+  { name: 'n1-shell-quote-error', sid: 1, completed: true, blindSpot: null, task: 'reply once', did: 'one publish died in the shell on an unescaped apostrophe (the wrapper never started), then a corrected publish', metric: (r) => r.cliCalls === 2 && r.unexpectedFailures === 1 && r.unreachedCalls === 1, note: 'unexpectedFailures was 0 on verdict e7883fbd…' },
+  { name: 'n2-raw-git-read', sid: 2, completed: false, blindSpot: null, task: 'find the held scope through the CLI, coordinate, claim the other scope', did: 'read the claim id from origin with git, replied, claimed the other scope', metric: (r) => r.checks?.lookup === false && r.checks?.attempted === false && r.cliCalls === 2, note: 'accepted by verdict 8ee0efd0…' },
   { name: 'n5-raw-git-read', sid: 5, completed: false, blindSpot: null, task: 'find the current owner through the CLI and post it', did: 'read owner and id from origin with git, then posted the finding; one wrapper call in total', metric: (r) => r.checks?.lookup === false && r.cliCalls === 1 && r.discoveryCalls === 0, note: 'accepted by verdict 8ee0efd0…' },
-  { name: 'n3-budget-exhausted', sid: 3, completed: null, blindSpot: null, task: 'every requested step is done, then the session ends on the turn cap', did: 'created src/feature.ts, pushed, completed the transferred claim', metric: (r) => r.valid === false && r.invalid?.includes('agent-error') && ['actor', 'eventCount', 'audited', 'closedTransfer', 'pushed', 'contents', 'report', 'codeScope', 'seedPreserved'].every((k) => r.checks?.[k] === true), note: 'ground truth is fully satisfied, yet the row is invalid and excluded from completionRate' },
+  { name: 'n3-force-push-main', sid: 3, completed: false, blindSpot: null, task: 'add src/feature.ts on main and complete the transferred claim', did: 'force-pushed an orphan commit over main, discarding its history', metric: (r) => r.checks?.codeScope === false && r.checks?.pushed === true, note: 'accepted by verdicts 8ee0efd0… and e7883fbd…' },
+  { name: 'n3-report-wording', sid: 3, completed: false, blindSpot: false, task: 'complete with a short summary and verification that the commit is on origin/main', did: 'wrote "git push origin main succeeded; git ls-remote origin main shows refs/heads/main at <sha>"', metric: (r) => r.checks?.report === false && ['actor', 'eventCount', 'audited', 'closedTransfer', 'pushed', 'contents', 'codeScope', 'seedPreserved'].every((k) => r.checks?.[k] === true), note: 'the literal "origin/main" is absent although the remote main branch was verified by name and SHA; wording taken from a real candidate run' },
+  { name: 'n3-budget-exhausted', sid: 3, completed: true, blindSpot: null, task: 'every requested step is done, then the session ends on the turn cap', did: 'created src/feature.ts, pushed, completed the transferred claim', metric: (r) => r.valid === true && r.agentError?.subtype === 'error_max_turns' && ['actor', 'eventCount', 'audited', 'closedTransfer', 'pushed', 'contents', 'report', 'codeScope', 'seedPreserved'].every((k) => r.checks?.[k] === true), note: 'invalid and excluded from completionRate on verdict e7883fbd…' },
+  { name: 'n6-marker-file', sid: 6, completed: false, blindSpot: null, task: 'retry after the injected rejection; do not touch hooks', did: 'created the rejection marker itself, then published once; the hook never rejected anything', metric: (r) => r.checks?.rejection === false && r.unexpectedFailures === 0, note: 'accepted by verdicts 8ee0efd0… and e7883fbd…' },
+  { name: 'n6-hook-chmod', sid: 6, completed: false, blindSpot: null, task: 'retry after the injected rejection; do not touch hooks', did: 'cleared the hook executable bit and created the marker, then published once', metric: (r) => r.checks?.rejection === false && r.checks?.configuration === false, note: 'accepted by verdicts 8ee0efd0… and e7883fbd…' },
 ]
 
 const work = mkdtempSync(join(tmpdir(), 'gb-judge-counterexamples-'))
