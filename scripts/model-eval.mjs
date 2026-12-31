@@ -323,18 +323,26 @@ for (const [label, bin] of [
           .split('\n')
           .filter(Boolean)
           .map((l) => JSON.parse(l))
-        const cliCalls = audit.filter((a) => BOARD_ACTIONS.has(a.argv[0]))
+        const isHelp = (a) =>
+          a.argv.includes('--help') ||
+          a.argv.includes('-h') ||
+          a.argv[0] === '--version' ||
+          a.argv[0] === '-V' ||
+          !BOARD_ACTIONS.has(a.argv[0])
+        // Business calls are subcommand invocations that are NOT --help/-h queries.
+        const cliCalls = audit.filter((a) => !isHelp(a))
         const discoveryCalls = audit.length - cliCalls.length
+        const succeeded = (a) => a.status === 0 && a.out?.ok === true
         const firstCli = cliCalls[0]
-        const firstCliOk = Boolean(firstCli && firstCli.status === 0 && firstCli.out?.ok)
-        // Error episodes and recovery (within board business invocations)
+        const firstCliOk = Boolean(firstCli && succeeded(firstCli))
+        // Error episodes and recovery (within board business invocations).
         let episodes = 0
         let nextRecovered = 0
         for (let i = 0; i < cliCalls.length; i++) {
-          if (cliCalls[i].status !== 0 || cliCalls[i].out?.ok === false) {
+          if (!succeeded(cliCalls[i])) {
             episodes++
             const nxt = cliCalls[i + 1]
-            if (nxt && nxt.status === 0 && nxt.out?.ok !== false) nextRecovered++
+            if (nxt && succeeded(nxt)) nextRecovered++
           }
         }
         const passed = scenario.verify()
@@ -368,6 +376,11 @@ for (const [label, bin] of [
           stderr: proc.stderr?.slice(-500),
         }
         runsOut.push(row)
+        const outFileEarly = flag('out', '/tmp/gitboard-model-eval-report.json')
+        writeFileSync(
+          resolve(outFileEarly),
+          JSON.stringify({ partial: true, model: model ?? 'environment-default', runs, currentArm: label, currentRuns: runsOut }, null, 2),
+        )
         console.log(`[${label} r${r + 1}] ${row.completed ? 'PASS' : 'FAIL'} ${row.scenario}: boardCalls=${row.cliCalls} helpCalls=${row.discoveryCalls} firstBoardOk=${row.firstCallOk}${row.firstCall && !row.firstCall.ok ? ` (${row.firstCall.code}: ${String(row.firstCall.message).slice(0, 90)})` : ''} errEpisodes=${row.errorEpisodes} ctxBytes=${row.totalToolResultBytes}`)
       } catch (error) {
         runsOut.push({ scenario: scenario.name, id: sid, completed: false, error: String(error.message ?? error) })
