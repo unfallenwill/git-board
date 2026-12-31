@@ -13,6 +13,9 @@ function unpack(row: Row): Event & { hash: string } {
   return { ...JSON.parse(row.body), hash: row.hash }
 }
 type Owner = { scope: string; owner: string; id: string }
+function previousAction(row: Row) {
+  return (JSON.parse(row.body) as Event).action
+}
 
 export class LocalIndex {
   private db: DatabaseSync
@@ -63,18 +66,42 @@ export class LocalIndex {
       if (!previous?.scope)
         throw new BoardError(
           'NOT_FOUND',
-          'Search active=true and use the current event.id as claim',
-          { claim: data.claim },
+          previous
+            ? `Event ${data.claim} is a ${previousAction(previous)} event, not a claim or handoff`
+            : 'Unknown claim event ID',
+          {
+            claim: data.claim,
+            hint: 'Call search {"active":true} (or inspect this ID to see its chain) and pass a current claim/handoff event.id as claim.',
+          },
         )
       const current = this.owner(previous.scope)
       if (current?.id !== data.claim || current.owner !== agent)
         throw new BoardError(
           'STALE_CLAIM',
-          'Check current.owner. Only that agent can retry with current.id as claim. If closed, claim again.',
-          { claim: data.claim, current: current ?? null },
+          current
+            ? 'This claim ID is no longer current, or is owned by another agent'
+            : 'This scope is no longer claimed (released, completed, or superseded)',
+          {
+            claim: data.claim,
+            current: current ?? null,
+            hint: !current
+              ? 'Call claim with {scope, text} to acquire the scope again, then use the new event.id.'
+              : current.owner === agent
+                ? `You still own this scope under a newer event ID. Retry with claim="${current.id}".`
+                : `Only current.owner (${current.owner}) may operate on this scope with claim="${current.id}". Ask them to handoff to you, or claim another scope.`,
+          },
         )
       if ('to' in data && data.to === agent)
-        throw new BoardError('INVALID', 'Cannot transfer to yourself')
+        throw new BoardError('INVALID', 'Cannot handoff to yourself', {
+          errors: [
+            {
+              field: 'to',
+              issue: `Recipient "${agent}" equals your current identity`,
+              expected: 'Another agent name/UUID, or omit "to" to release',
+            },
+          ],
+          hint: 'Use handoff without "to" to release the scope so anyone can claim it.',
+        })
       return previous.scope
     }
     if ('kind' in data) {
@@ -82,8 +109,11 @@ export class LocalIndex {
       if (data.replyTo && !parent)
         throw new BoardError(
           'NOT_FOUND',
-          'Search for the parent and use its event.id as replyTo',
-          { replyTo: data.replyTo },
+          'Unknown reply target',
+          {
+            replyTo: data.replyTo,
+            hint: 'Run search or read (peek=true) to find an existing parent event.id, then retry with that UUID in replyTo.',
+          },
         )
       return data.scope ?? (parent ? parent.scope : null)
     }
@@ -146,7 +176,9 @@ export class LocalIndex {
       ? this.db.prepare('SELECT seq FROM events WHERE hash=?').get(hash)?.seq
       : 0
     if (seq === undefined)
-      throw new BoardError('CURSOR_MISSING', 'Cursor is outside board history')
+      throw new BoardError('CURSOR_MISSING', 'Cursor is outside board history', {
+        hint: `Delete ${cursor} (passing peek=true alone does not skip cursor lookup), then call read to replay from the start.`,
+      })
     const rows = this.db
       .prepare('SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?')
       .all(seq, limit + 1) as Row[]
@@ -194,11 +226,10 @@ export class LocalIndex {
     const { id } = inputs.inspect.parse(input)
     const row = this.find(id)
     if (!row)
-      throw new BoardError(
-        'NOT_FOUND',
-        'Search for the event and pass its UUID as id',
-        { id },
-      )
+      throw new BoardError('NOT_FOUND', 'Unknown event ID', {
+        id,
+        hint: 'Use an event.id from read, search or a previous write result (UUID), not a commit SHA. Run search {"limit":20} to list recent events.',
+      })
     // Each link points to an earlier event. Walk up to one root, then
     // follow indexed child links, including siblings of the selected event.
     const rows = this.db

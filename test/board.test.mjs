@@ -505,3 +505,176 @@ test('reply tree includes ancestors, siblings and inherited scopes', async (t) =
     'peek',
   )
 })
+
+test('MCP payloads stay valid JSON at any size, slim structuredContent, and give self-healing hints', async (t) => {
+  const { a, b } = fixture(t)
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [bin, 'mcp'],
+    cwd: a,
+    env: { ...env, BOARD_AGENT: 'alice' },
+  })
+  const client = new Client({ name: 'ergonomics-check', version: '1.0.0' })
+  await client.connect(transport)
+  t.after(() => client.close())
+
+  const { tools } = await client.listTools()
+  const schema = (name) => tools.find((t) => t.name === 'board_' + name).inputSchema.properties
+  assert.match(schema('publish').scope.description, /inherits? its parent scope/i)
+  assert.match(schema('search').scope.description, /effective scope/i)
+  assert.match(schema('inspect').id.description, /event\.id/i)
+
+  // Build a thread whose JSON far exceeds 2048 chars, with requestIds set.
+  const q = await call(a, 'publish', { kind: 'question', text: 'Big payload test' })
+  for (let i = 0; i < 10; i++) {
+    const r = await client.callTool({
+      name: 'board_publish',
+      arguments: {
+        kind: 'reply',
+        replyTo: q.event.id,
+        text: `Reply ${i}: ` + '详细说明 unicode 与 whitespace 处理 '.repeat(12),
+        requestId: randomUUID(),
+      },
+    })
+    assert.equal(r.isError, false, JSON.stringify(r))
+    // structuredContent strips data.requestId (identical to event.id) but keeps hash.
+    assert.equal('requestId' in r.structuredContent.event.data, false)
+    assert.equal(typeof r.structuredContent.event.hash, 'string')
+    assert.equal(typeof r.structuredContent.event.data.text, 'string')
+    // content[0].text must remain parseable JSON and keep CLI-equivalent fields.
+    const parsed = JSON.parse(r.content[0].text)
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.event.data.requestId, r.structuredContent.event.id)
+  }
+  const readMcp = await client.callTool({ name: 'board_read', arguments: { peek: true, limit: 100 } })
+  assert.ok(JSON.stringify(readMcp.structuredContent).length > 4000)
+  const parsedRead = JSON.parse(readMcp.content[0].text)
+  assert.equal(parsedRead.events.length, readMcp.structuredContent.events.length)
+  assert.ok(readMcp.structuredContent.events.every((e) => !('requestId' in e.data)))
+
+  // Self-handoff INVALID carries structured errors and hint.
+  const claim = (await call(a, 'claim', { scope: 'self-test', text: 'mine' })).event.id
+  const selfTo = await client.callTool({
+    name: 'board_handoff',
+    arguments: { claim, to: 'alice', text: 'to me' },
+  })
+  assert.equal(selfTo.isError, true)
+  assert.equal(selfTo.structuredContent.code, 'INVALID')
+  assert.equal(selfTo.structuredContent.errors[0].field, 'to')
+  assert.match(selfTo.structuredContent.hint, /omit "to"|release/i)
+
+  // STALE_CLAIM on a released scope explains current=null and how to re-claim.
+  const released = await call(a, 'handoff', { claim, text: 'release scope' })
+  const stale = await client.callTool({
+    name: 'board_handoff',
+    arguments: { claim, text: 'stale attempt' },
+  })
+  assert.equal(stale.structuredContent.code, 'STALE_CLAIM')
+  assert.equal(stale.structuredContent.current, null)
+  assert.match(stale.structuredContent.hint, /claim/i)
+  assert.ok(released.event.id)
+
+  // STALE_CLAIM when another agent tries to operate on my current claim:
+  // hint tells them only the current owner can use current.id.
+  const claimS2 = (await call(a, 'claim', { scope: 'self-test-2', text: 'other' })).event.id
+  const otherStale = await call(b, 'handoff', { claim: claimS2, text: 'not owner' }, false)
+  assert.equal(otherStale.code, 'STALE_CLAIM')
+  assert.equal(otherStale.current.owner, 'alice')
+  assert.equal(otherStale.claim, claimS2)
+  assert.match(otherStale.hint, new RegExp(`claim="${claimS2}"`))
+
+  // NOT_FOUND: passing a publish event ID to handoff, and unknown inspect ID.
+  const notClaim = await client.callTool({
+    name: 'board_complete',
+    arguments: { claim: q.event.id, commit: 'a'.repeat(40), text: 'x', verification: 'y' },
+  })
+  assert.equal(notClaim.structuredContent.code, 'NOT_FOUND')
+  assert.match(notClaim.structuredContent.hint, /search/i)
+  const noEvent = await client.callTool({
+    name: 'board_inspect',
+    arguments: { id: randomUUID() },
+  })
+  assert.equal(noEvent.structuredContent.code, 'NOT_FOUND')
+  assert.ok(noEvent.structuredContent.hint)
+
+  // INVALID_COMMIT is distinguishable from INVALID via code and hint.
+  const reclaim = (await call(a, 'claim', { scope: 'commit-hint', text: 'c' })).event.id
+  const badCommit = await client.callTool({
+    name: 'board_complete',
+    arguments: { claim: reclaim, commit: 'a'.repeat(40), text: 'x', verification: 'y' },
+  })
+  assert.equal(badCommit.structuredContent.code, 'INVALID_COMMIT')
+  assert.match(badCommit.structuredContent.hint, /push/i)
+
+  const again = (await call(a, 'claim', { scope: 'self-test', text: 're-claimed' })).event.id
+  // Inspect any event in a claim chain sees the chain and completion patch.
+  writeFileSync(join(a, 'app'), 'chain patch content\n')
+  git(a, 'commit', '-am', 'chain change')
+  git(a, 'push', 'origin', 'main')
+  const sha = git(a, 'rev-parse', 'HEAD')
+  const done = await call(a, 'complete', {
+    claim: again,
+    commit: sha,
+    text: 'done',
+    verification: 'verified',
+  })
+  const fromOrig = await client.callTool({ name: 'board_inspect', arguments: { id: again } })
+  assert.match(fromOrig.structuredContent.patch, /\+chain patch content/)
+  assert.ok(JSON.parse(fromOrig.content[0].text).ok)
+  const fromDoneText = JSON.parse(
+    (await client.callTool({ name: 'board_inspect', arguments: { id: done.event.id } })).content[0].text,
+  )
+  assert.match(fromDoneText.patch, /structuredContent\.patch/)
+})
+
+test('legacy v1 events without new fields replay cleanly and keep exact idempotent comparisons', async (t) => {
+  const { a, b, origin } = fixture(t)
+  // Simulate a v1 event committed by an older client (no requestId field, or an
+  // explicit requestId, and data.scope omitted on a non-reply message).
+  const oldId1 = randomUUID()
+  const oldId2 = randomUUID()
+  const commitTree = git(origin, 'commit-tree', '4b825dc642cb6eb9a060e54bf8d69288fbee4904', '-m', JSON.stringify({
+    v: 1,
+    id: oldId1,
+    agent: 'legacy-alice',
+    time: '2026-12-31T10:00:00.000Z',
+    action: 'claim',
+    data: { scope: 'legacy/scope.ts', text: 'legacy work' },
+  }))
+  const commitTree2 = git(origin, 'commit-tree', '4b825dc642cb6eb9a060e54bf8d69288fbee4904', '-p', commitTree, '-m', JSON.stringify({
+    v: 1,
+    id: oldId2,
+    agent: 'legacy-alice',
+    time: '2026-12-31T10:01:00.000Z',
+    action: 'publish',
+    data: { kind: 'reply', replyTo: oldId1, text: 'legacy note' },
+  }))
+  git(origin, 'update-ref', 'refs/heads/git-board', commitTree2)
+
+  // New clone (b) replays history without modifying or rejecting legacy data.
+  const readB = await call(b, 'read', { limit: '10' })
+  assert.equal(readB.events.length, 2)
+  assert.deepEqual(readB.events[0].data, { scope: 'legacy/scope.ts', text: 'legacy work' })
+  assert.equal(readB.events[1].data.scope, undefined)
+
+  // Force full index rebuild and verify replay + effective scope inheritance.
+  rmSync(join(b, '.git/git-board/index.sqlite'))
+  assert.equal((await call(b, 'search', { scope: 'legacy/scope.ts' })).events.length, 2)
+
+  // Legacy claim is still owned by legacy-alice and completable by them.
+  writeFileSync(join(a, 'app'), 'legacy completion\n')
+  git(a, 'commit', '-am', 'legacy change')
+  git(a, 'push', 'origin', 'main')
+  const sha = git(a, 'rev-parse', 'HEAD')
+  const reqId = randomUUID()
+  const completeData = { claim: oldId1, commit: sha.toUpperCase(), text: 'done', verification: 'ok', requestId: reqId }
+  const first = await call(a, 'complete', completeData, true, 'legacy-alice')
+  assert.equal(first.event.data.commit, sha.toLowerCase())
+  assert.equal('hash' in first.event && typeof first.event.hash, 'string')
+  // Retrying with the exact original caller payload hits idempotency (prior.data normalized identically).
+  const retry = await call(a, 'complete', completeData, true, 'legacy-alice')
+  assert.equal(retry.duplicate, true)
+  assert.equal(retry.event.id, first.event.id)
+  assert.equal((await call(b, 'search', { active: true })).events.length, 0)
+})

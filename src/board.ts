@@ -31,7 +31,13 @@ export class Board {
     const tip = await this.history.tip()
     if (!tip) {
       if (last)
-        throw new BoardError('HISTORY_CHANGED', 'Board branch was deleted')
+        throw new BoardError(
+          'HISTORY_CHANGED',
+          'Board branch was deleted on origin',
+          {
+            hint: 'Stop writes and inspect origin refs/heads/git-board; do not delete local SQLite to bypass this check.',
+          },
+        )
       return ''
     }
     for await (const { hash, message } of this.history.changes(last, tip)) {
@@ -86,6 +92,10 @@ export class Board {
           throw new BoardError(
             'ID_REUSED',
             'Request ID belongs to a different operation',
+            {
+              requestId: id,
+              hint: 'For a new operation generate a fresh UUID requestId; only reuse an identical requestId when retrying the exact same write.',
+            },
           )
         return { event: prior, duplicate: true }
       }
@@ -106,7 +116,10 @@ export class Board {
     throw new BoardError(
       'BUSY',
       'Concurrent writes, retry with the same requestId',
-      { requestId: id },
+      {
+        requestId: id,
+        hint: `Retry the exact same call with requestId="${id}" (or inspect/search it first, it may have landed).`,
+      },
     )
   }
 

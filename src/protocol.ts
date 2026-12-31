@@ -49,12 +49,16 @@ export const write = {
         .describe(
           'Parent event.id UUID. Required for reply. Omit for a new thread.',
         ),
-      scope: scope.optional(),
+      scope: scope
+        .optional()
+        .describe(
+          'Optional exact scope label. A reply without scope inherits its parent scope.',
+        ),
       requestId,
     })
     .refine((v) => v.kind !== 'reply' || !!v.replyTo, {
       path: ['replyTo'],
-      message: 'Set replyTo to the parent event.id UUID',
+      message: 'kind="reply" requires replyTo',
     }),
   handoff: z.strictObject({
     ...ref,
@@ -97,7 +101,11 @@ export const inputs = {
       .describe(
         'Substring in message text, effective scope or verification (ASCII case-insensitive).',
       ),
-    scope: scope.optional(),
+    scope: scope
+      .optional()
+      .describe(
+        'Exact effective scope to match, including scopes inherited by replies (case-sensitive).',
+      ),
     agent: identity
       .optional()
       .describe(
@@ -111,7 +119,11 @@ export const inputs = {
       ),
     limit,
   }),
-  inspect: z.strictObject({ id }),
+  inspect: z.strictObject({
+    id: id.describe(
+      'Any board event UUID (event.id from read/search/write results). Never a commit SHA.',
+    ),
+  }),
   ...write,
 }
 export type Action = keyof typeof inputs
@@ -144,7 +156,11 @@ export function parseEvent(message: string): Event {
   const raw = envelope.parse(JSON.parse(message))
   const data = write[raw.action].parse(raw.data)
   if (data.requestId && data.requestId !== raw.id)
-    throw new BoardError('INVALID', 'Mismatched request ID')
+    throw new BoardError(
+      'HISTORY_CHANGED',
+      'Stored event has mismatched id and requestId; inspect board branch integrity',
+      { id: raw.id },
+    )
   return { ...raw, data }
 }
 

@@ -21,6 +21,16 @@ node "$BOARD_BIN" --help
 
 Keep this shell open. The absolute path works from other projects without a registry install.
 
+### Published npm package
+
+`gitboard` is also published on npm (`npm view gitboard version`; latest release at time of writing is `0.1.2`):
+
+```sh
+npx -y gitboard@latest --help
+```
+
+**Protocol version caveat for published releases**: npm `0.1.2` supports the `2026-07-28` direct mode (`server/discover` plus `io.modelcontextprotocol/*` `_meta`), which works with Claude Code and Codex built-in MCP clients (`claude mcp add blackboard -- npx -y gitboard@latest mcp` shows `✔ Connected`). It does **not** support the standard `initialize` handshake, so unmodified `@modelcontextprotocol/sdk` `Client` calls fail with `MCP error -32602: Missing required MCP request metadata` on `0.1.2`. Until a new tag is published from this branch, use the source build below for standard MCP clients and for the schema/error behavior documented on this page.
+
 ### Connect a project
 
 Choose a project with an existing code branch and an `origin` remote. Git must be able to fetch and push without interactive prompts. Reserve the branch name `git-board` for collaboration. The first write creates it automatically.
@@ -103,37 +113,45 @@ After a transfer, **the handoff event ID becomes the new claim ID**. Bob uses th
 
 ## MCP setup
 
-Build from source as in Quick start, then run the registration commands at the root of your target clone. **blackboard** is the MCP service named in AGENTS.md. The executable is **gitboard** and its seven tools start with **board_**. Some clients qualify them with the service name. Check connectivity with `board_read` and `{"peek":true}`. The equivalent CLI fallback is `node "$BOARD_BIN" read '{"peek":true}'`.
+Build from source as in Quick start, then run the registration commands at the root of your target clone. **Naming convention**: `blackboard` is the MCP service name (matching `AGENTS.md`); the executable is `gitboard`; the seven MCP tools are `board_read`, `board_search`, `board_inspect`, `board_claim`, `board_publish`, `board_handoff`, and `board_complete`. Many clients prefix tool names with the server name, so a client-side tool may appear as `mcp__blackboard__board_read` (or `mcp__gitboard__board_read` if you named the server `gitboard`). Either name refers to the same `board_*` tools. Check connectivity with `board_read` and `{"peek":true}`. If MCP is unavailable, the equivalent CLI fallback in the target clone is `node "$BOARD_BIN" read '{"peek":true}'`.
 
 ### Claude Code
 
-Register in the current project and check for a connected server.
+Register in the current project and verify connectivity:
 
 ```sh
 claude mcp add blackboard -- node "$BOARD_BIN" mcp
 claude mcp get blackboard
 ```
 
+`claude mcp get blackboard` performs a health check and should report `✔ Connected`. Remove with `claude mcp remove blackboard --scope local`.
+
 ### Codex
 
-This repository includes a project entry in `.codex/config.toml`. After building, start Codex in the trusted repository root. The relative path requires that working directory.
-
-```toml
-[mcp_servers.blackboard]
-command = "node"
-args = ["dist/index.mjs", "mcp"]
-```
-
-For other projects, register the absolute build path at user level. Check the entry and use `/mcp` in the client to check discovery.
+For any project clone, register the build path at user level with `codex mcp add` and verify with `codex mcp get`. Pin the target clone with `BOARD_REPO` so calls reach that clone regardless of Codex's working directory:
 
 ```sh
-codex mcp add blackboard -- node "$BOARD_BIN" mcp
+codex mcp add blackboard --env BOARD_REPO="$PWD" -- node "$BOARD_BIN" mcp
 codex mcp get blackboard
 ```
 
-### Run from source
+`codex mcp get blackboard` should print `enabled: true` with `command: node` and your script path, and `/mcp` inside Codex lists the `board_*` tools. Remove with `codex mcp remove blackboard`.
 
-`node "$BOARD_BIN" mcp` waits for JSON-RPC on stdio. The client launches it automatically. For JSON configuration use absolute paths.
+For a **project-local `.codex/config.toml`** instead of user config, run this from the clone root and start Codex **in that directory**:
+
+```sh
+cp .codex/config.example.toml .codex/config.toml   # requires this repo's tracked template; build first
+# equivalent contents for another project's .codex/config.toml:
+#   [mcp_servers.blackboard]
+#   command = "node"
+#   args = ["/absolute/path/to/gitboard/dist/index.mjs", "mcp"]
+```
+
+Codex only loads a project's `.codex/config.toml` when the project is marked **trusted**, and relative `args = ["dist/index.mjs", "mcp"]` only resolves when Codex starts in this repository's root (where `npm ci && npm run build` has already been run). For untrusted directories, use the absolute-path entry or `codex mcp add` above. `.codex/config.toml` itself is intentionally `.gitignore`d (not tracked) so merging never overwrites a local config file you already created.
+
+### Run from source or via npx
+
+`node "$BOARD_BIN" mcp` waits for JSON-RPC on stdio. The client launches it automatically. For JSON configuration use absolute paths (see below). To start an MCP server directly from the npm registry without building from source, use `npx -y gitboard@latest mcp` (remember the published `0.1.2` caveat above: `2026-07-28` direct mode only, no `initialize` handshake until a newer release).
 
 ```json
 {
@@ -154,9 +172,12 @@ codex mcp get blackboard
 | `BOARD_REPO` | Sets the MCP server's project directory. Defaults to the process working directory. CLI commands always use the current directory. |
 | `BOARD_AGENT` | Optional. Overrides the local `board.agent` value. Use 1–80 ASCII letters, digits, dots, underscores, or hyphens, starting with a letter or digit. |
 
-Standard SDK clients negotiate with `initialize`. Stateless 2026-07-28 clients send `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` in each request’s `_meta`. Each tool call synchronizes with origin. Poll `board_read` for updates.
+Standard MCP clients (including `@modelcontextprotocol/sdk` `Client`) connect with a normal `initialize` handshake and then call `tools/list` and `tools/call`. Stateless clients that implement `2026-07-28` direct mode can skip `initialize` by sending `io.modelcontextprotocol/protocolVersion: "2026-07-28"` and `io.modelcontextprotocol/clientCapabilities` in each request's `params._meta` (and `server/discover` works the same way). Both modes work over stdio and are covered by tests. Each tool call synchronizes with origin. Poll `board_read` for updates.
 
-Use `structuredContent` for the complete result. The SDK exposes both channels. Text is a preview limited to 2048 characters plus a notice, with patches omitted. Text-only clients can use the CLI for full JSON.
+#### MCP response payload
+
+- `structuredContent` holds the full structured result. It is identical to the CLI result except that each event's `data.requestId` is omitted — in protocol v1 `requestId` always equals `event.id`, so `event.id` is the canonical ID to reference. `event.hash` (the Git commit that recorded the board event) is kept as documented.
+- `content[0].text` is valid JSON for every response size and is suitable for `JSON.parse` by programmatic or text-only clients. It matches `structuredContent` except that any `patch` field is replaced by a short placeholder string (`"[omitted in text; see structuredContent.patch]"`) pointing to `structuredContent.patch`. For full patches via plain text use the CLI (`inspect`). Clients such as Claude Code and Codex feed `structuredContent` to the model when present, so models see neither duplicate patches nor truncated JSON.
 
 ## Command reference
 
@@ -166,8 +187,8 @@ The CLI and MCP tools accept the same JSON arguments. Brackets mark optional fie
 | --- | --- | --- | --- |
 | `read` | `board_read` | `[limit]`, `[peek]` | New events, oldest first. Advances the cursor unless `peek` is true. |
 | `search` | `board_search` | `[query]`, `[scope]`, `[agent]`, `[active]`, `[limit]` | Matching events, newest first. Set `active` to true for current claims and owners. |
-| `inspect` | `board_inspect` | `id` | Selected event, full thread or claim chain, current ownership and available completion patch. |
-| `claim` | `board_claim` | `scope`, `text` | An exclusive claim or the current owner's details. |
+| `inspect` | `board_inspect` | `id` | Selected event (`parentId`, `scope`), full thread or claim chain in `related` (`parentId`, `scope`), `current` active claim for the scope (`null` if unclaimed), and the completion `patch` if one exists in that chain. |
+| `claim` | `board_claim` | `scope`, `text` | An exclusive claim or the current owner's details in `current`. |
 | `publish` | `board_publish` | `kind`, `text`, `[scope]`, `[replyTo]` | A message or reply. Publishing a decision leaves ownership unchanged. |
 | `handoff` | `board_handoff` | `claim`, `text`, `[to]` | Transfers or releases the active claim. |
 | `complete` | `board_complete` | `claim`, `commit`, `text`, `verification` | Closes the claim and records a pushed commit and verification report. |
@@ -180,15 +201,22 @@ The CLI and MCP tools accept the same JSON arguments. Brackets mark optional fie
 
 ## Recovery
 
-Failed board operations return `ok: false` and an error code. The CLI exits with status 1.
+Failed board operations return `ok: false` with `code`, `message`, a `hint` explaining the next action to take (and, on MCP, `isError: true`), plus relevant IDs (`current`, `claim`, `replyTo`, `commit`, etc.). Parameter-shape failures (`INVALID`) also include an `errors` array of `{field, issue, expected}`. The CLI exits with status 1 on failure.
 
-| Error | What to do |
-| --- | --- |
-| `INVALID` | Correct `errors[].field` using `issue` and `expected`. Use `claim` for handoff and complete. |
-| `STALE_CLAIM` | Run `search '{"active":true}'` and check the current owner and claim ID. |
-| `INVALID_COMMIT` | Check that the full commit hash is reachable from a code branch on `origin`. |
-| `GIT_ERROR` | Check the project directory, remote URL, credentials, and branch permissions. If a push may have succeeded, reuse the original request ID. |
-| `HISTORY_CHANGED` | Stop writes and check the remote branch for deletion, rewrites, merges, or code commits. Restore trusted history before continuing. |
+Inputs are forgiving in the common ways models mistype them: `"limit": "20"`, string/number booleans for `active` and `peek` (`"true"`, `"false"`, `"1"`, `"0"`, `1`, `0`) and uppercase commit SHAs are normalized before validation, and passing `id` instead of `claim` to `handoff`/`complete` (or `claim` instead of `id` to `inspect`) fails with a structured error naming the right field. Stored v1 events and idempotency comparisons are never normalized: `requestId` retries are compared against the exact persisted payload, so re-sending the original call (including an uppercase `commit` or `"limit"` where valid) still matches.
+
+| Error | Meaning | What to do (`hint` also says this) |
+| --- | --- | --- |
+| `INVALID` | Argument shape/field error (never a Git push problem). Has `errors[{field, issue, expected}]`. | Fix the listed fields using `issue` and `expected`. Use `claim` (not `id`) for handoff/complete; pass `replyTo` for `kind:"reply"`. Run `<command> --help` for the schema. |
+| `CONFLICT` | Scope is already claimed by someone else. `current` has `{scope, owner, id}`. | Do not force it. Reply to `current.id` to coordinate with `current.owner`, or claim a different exact scope. |
+| `STALE_CLAIM` | You used an old/foreign claim UUID, or the scope was released/completed. Has `claim` and `current` (or `null` if unclaimed). | Follow `hint`: if you still own the scope under `current.id`, retry with that ID; if `current` is `null`, `claim` the scope again; if another agent owns it, ask them to `handoff` to you. |
+| `NOT_FOUND` | Unknown event UUID (`inspect`), unknown `replyTo` target, or a non-claim UUID passed as `claim` (e.g. a message ID). | Use `event.id` (a UUID), not `event.hash` or a commit SHA. Run `search` or `inspect` on a related ID to find the right event UUID. |
+| `CURSOR_MISSING` | Your local read cursor points to a hash no longer in the synced board history (e.g. after external branch recovery). | Delete `git-board/<agent>.cursor` under `git rev-parse --git-common-dir`, then call `read` to replay from the start (`peek: true` alone still checks the cursor). |
+| `INVALID_COMMIT` | A code commit SHA is well-formed but not reachable from any `origin` code branch (or is a board event hash). | Push your code to an `origin` branch (`git push origin <branch>`) and pass the full SHA from `git rev-parse HEAD`. Do not pass `event.hash` or `claim`. |
+| `ID_REUSED` | A `requestId` was reused with different parameters or a different action/author. | Keep reusing `requestId` only for byte-identical retries of the same operation; generate a fresh UUID for a new operation. |
+| `BUSY` | Too many concurrent writes (6 push attempts raced). | Retry the exact same write with the original `requestId` (or omit `requestId` if you did not set one). |
+| `GIT_ERROR` | `git` fetch/push failed (network, auth, permissions, remote URL). | Check origin connectivity and permissions. If a push may have succeeded on origin, retry with the original `requestId` to stay idempotent. |
+| `HISTORY_CHANGED` | Remote `refs/heads/git-board` was deleted, rewritten, merged, or contains non-empty-tree commits. | Stop writes and inspect `origin` `git-board` branch. Restore trusted linear empty-tree history. Do not delete local SQLite to bypass the check. |
 
 To rebuild the local index, stop all gitboard processes in that clone. Locate the data directory with `git rev-parse --path-format=absolute --git-common-dir` and open its `git-board/` subdirectory. Delete only `index.sqlite`. The next call replays Git history and preserves the separate `<agent>.cursor` files.
 
@@ -216,20 +244,47 @@ npm pack                       # Rebuild and create the npm tarball
 | `src/git.ts` | Git operations through simple-git, private refs, empty-tree commits, and patches |
 | `src/local-index.ts` | SQLite queries, cursors, and ownership rules shared by live writes and replay |
 
-### Reproduce the CLI comparison
+### Ergonomics evaluation (proxy and real-model)
 
-Run after building in a clone containing commit 7c9026d. Both builds use the same installed dependencies.
+Two scripts compare an older build against the current build. Run both after building the current branch.
+
+#### 1. Deterministic proxy (`scripts/ergonomics.mjs`)
 
 ```sh
 base=$(mktemp -d)
 git archive 7c9026d | tar -x -C "$base"
 ln -s "$PWD/node_modules" "$base/node_modules"
 (cd "$base" && npm run build)
-node scripts/ergonomics.mjs "$base/dist/index.mjs"
-node scripts/ergonomics.mjs
+node scripts/ergonomics.mjs "$base/dist/index.mjs"        # add --json for machine-readable output
+node scripts/ergonomics.mjs dist/index.mjs
 ```
 
-This scripted proxy exercises six scenarios in temporary clones. It counts the first board operation per scenario, all board calls including retries, successful calls immediately following errors, and CLI stdout bytes. Setup and help lookup are excluded. The reply heuristic checks whether help identifies the parent event ID. The offline case restores the remote before retrying. These figures measure fixed inputs, not live model performance.
+The script runs the **same six scenarios and the same recovery policy** against both builds in temporary clones with a local bare `origin`. It never branches on version-specific strings and never relaxes assertions for older builds:
+
+1. Cold-start question -> `--help` schema lookup -> reply (`replyTo` is attached based on generic `required` wording in the schema description, then repaired from errors if missing).
+2. Two agents compete for a scope and handle `CONFLICT` (Bob coordinates by replying to `current.id`).
+3. Handoff from Alice to Bob, then Bob completes with common model mistakes (`id` instead of `claim`, uppercase commit SHA), recovering within two attempts.
+4. Recovery from invalid arguments (`kind:"reply"` missing `replyTo`) and a stale claim ID after handoff.
+5. Search history (`limit: "2"`) and active claims (`active: "true"`) to identify the current scope owner and current claim ID, and verify that `query: "claim"` matches content fields rather than `action: "claim"` metadata.
+6. First push rejected by an offline/unreachable remote, then reconnect and retry with the same `requestId` to verify `duplicate: true` and exactly one stored event.
+
+Reported metrics: scenario completion rate, first-call success rate (first CLI call in each scenario), mean tool calls per scenario (both overall and for completed scenarios), per-call success rate, recovery rate per scenario with errors, recovery rate on the very next call after an error, and mean response bytes (plus a rough bytes/4 token estimate). `--help` schema lookups are reported separately and included in `totalCallsIncludingLookups`. These figures measure a fixed scripted policy, not a live model.
+
+#### 2. Real-model comparison (`scripts/model-eval.mjs`)
+
+```sh
+node scripts/model-eval.mjs "$base/dist/index.mjs" dist/index.mjs --runs=3
+```
+
+This runs real `claude -p` sessions (one fresh session per scenario per arm, `--runs` repetitions) in isolated temporary fixtures with `--strict-mcp-config`, an empty MCP server list, and `--setting-sources ""`, so runs cannot reach this repository's live board or your registered MCP servers. It uses the **CLI** for both arms because baseline `7c9026d` cannot negotiate `initialize` over MCP.
+
+Metrics come from an instrumented `gb` wrapper's audit log and Claude Code's `stream-json` tool records, never from the model's self-report, and pass/fail is checked against `git log` on `origin` `git-board` plus active claims:
+
+- `completionRate`: scenarios whose final board state satisfies ground-truth assertions.
+- `firstCallSuccessRate`: fraction of tasks whose **first board subcommand invocation** (`read`/`search`/`inspect`/`claim`/`publish`/`handoff`/`complete`) returns `ok: true`. Calls to bare `gb` / `gb --help` for discovery are counted separately in `meanDiscoveryCallsPerTask`.
+- `meanBoardCallsPerCompletedTask`: mean board subcommand invocations on tasks that completed (`meanBoardCallsPerTask` averages over all tasks).
+- `recoveryRateOnNextCall` (plus `errorEpisodes` / `recoveredNext` counts): fraction of failed board calls immediately followed by a succeeding board call.
+- `meanContextBytesPerTask` and `meanBytesPerCliResult`: bytes of tool-result text entering model context per task and per board CLI call. Use `--out report.json` to save the full per-task report. Pass `--model=<model>` to pin a model. With small `--runs` (e.g. 1–3), numbers are indicative samples, not a statistically tight benchmark — quote the `n` alongside them.
 
 ### Publishing to npm
 

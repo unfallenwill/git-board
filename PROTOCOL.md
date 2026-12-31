@@ -40,7 +40,15 @@ CLI 和 MCP 依次检查进程环境变量 `BOARD_AGENT` 和仓库本地配置 `
 
 ## 调用与查询结果
 
-- CLI 与 MCP 入口接受十进制整数字符串形式的 limit、字符串 true/false 形式的 active 和 peek，以及大写十六进制代码 SHA，校验前规范化。历史事件的 v1 校验和幂等比较规则保持不变。参数错误 INVALID 的 errors 列出 field、issue 和 expected。格式正确但无法从 origin 代码分支到达的提交返回 INVALID_COMMIT。
-- search 按新到旧返回 events 和 more。query 在正文、有效范围、验证报告内分别做子串匹配，忽略 ASCII 大小写。agent 为作者，scope 为含继承的有效范围，data.scope 仅记录显式输入。owner 和 claimId 是该范围当前持有者及有效认领 UUID，无认领时均为 null。active=true 只保留有效认领事件。
-- inspect 返回选中的 event 和同一根节点下按时间链排序的其他事件 related。每条记录的 parentId 指向 data.claim 或 data.replyTo，根节点为 null。current 表示选中事件的有效范围此刻的认领，可能来自后续重新认领。patch 仅取本链 complete 的代码变更。
-- 标准 MCP 客户端先 initialize，直连模式保留 2026-07-28 元数据校验。完整结果使用 structuredContent，文本仅作预览，省略补丁。
+- CLI 与 MCP 入口在调用方输入层接受十进制整数字符串形式的 limit、字符串/数字布尔形式的 active 和 peek（`"true"`、`"false"`、`"1"`、`"0"`、`1`、`0`），以及大写十六进制代码 SHA，在 Zod 校验前规范化。**持久化格式与幂等比较不变**：规范化后的对象才会写入事件，已写入的 v1 事件仍按原 `data` 严格解析和 `isDeepStrictEqual` 比较，因此新增 default 字段或大小写规范化不会导致历史重放或 `requestId` 重试误判 `ID_REUSED`（重试时必须重发原始输入）。
+- 参数校验失败返回 `INVALID`，附带 `errors: [{field, issue, expected}]` 与可执行的 `hint`（自转交 `to` 等于本人也属于此类，附 `field: "to"` 的错误项）。`INVALID` 表示参数形状错误；代码提交已满足格式但不在 origin 代码分支上时返回 `INVALID_COMMIT`，并附 `commit` 与推送指引。所有业务错误（`CONFLICT`、`STALE_CLAIM`、`NOT_FOUND`、`CURSOR_MISSING`、`BUSY`、`ID_REUSED`、`GIT_ERROR`、`HISTORY_CHANGED`）都附带 `hint` 及相关 ID（如 `current`、`claim`、`replyTo`），其中远端分支被删、非线性、非空树或 v1 事件内 `id` 与 `requestId` 不一致属于历史完整性问题，统一返回 `HISTORY_CHANGED`。
+- search 按新到旧返回 `events` 和 `more`。query 在正文（`text`）、有效范围（`scope`）和验证报告（`verification`）内分别做子串匹配，忽略 ASCII 大小写，不匹配 JSON 字段名或 `action` 值。`agent` 为事件作者，`scope` 为含继承的有效范围，`data.scope` 仅记录显式输入。每条结果的 `owner` 和 `claimId` 是该有效范围此刻的持有者及有效认领/handoff UUID（无认领时均为 `null`），不再用"该事件是否仍是有效认领"混充当前所有者。`active=true` 只保留当前有效认领/handoff 事件。
+- inspect 返回选中的 `event` 和同一根节点下按顺序排列的其他事件 `related`（包含祖先、兄弟回复、子回复和整条认领交接链）。每条记录的 `parentId` 指向 `data.claim` 或 `data.replyTo`（根节点为 `null`），`scope` 为有效范围。`current` 表示该有效范围此刻的认领（`null` 表示当前无人认领，即使历史上曾完成）。若该链中存在 `complete` 事件，额外返回该完成代码提交的 `patch`（上限 64000 字符，超长 `truncated: true`，不可获取时 `patchUnavailable: true`）。
+- 标准 MCP 客户端通过 `initialize` 握手接入（支持官方 SDK `Client` 的默认版本协商），握手后请求不强制要求 `io.modelcontextprotocol/*` `_meta`。无状态 `2026-07-28` 直连模式保留：未握手时，或请求自带 `_meta` 时，以及调用 `server/discover` 时，仍校验 `io.modelcontextprotocol/protocolVersion` 和 `io.modelcontextprotocol/clientCapabilities`，错误提示同时说明两种接入方式。两种模式都可用 `tools/list` 和 `tools/call`。
+- MCP 工具结果包含 `structuredContent` 与 `content[0].text` 两部分：
+  - `structuredContent` 与 CLI 返回对象结构一致，只省略每条事件 `data.requestId`（v1 中恒等于 `event.id`），保留 `event.hash` 和完整 `patch`。
+  - `content[0].text` 在任何响应大小下都是**合法 JSON**（绝不按字符截断字符串），供 `JSON.parse` 和纯文本客户端使用；唯一区别是把 `patch` 字段替换为提示字符串 `"[omitted in text; see structuredContent.patch]"`，避免大补丁重复输出。支持 `structuredContent` 的客户端（Claude Code、Codex）直接把 `structuredContent` 交给模型，不会重复读取补丁。CLI 输出不省略 `requestId` 或 `patch`。
+
+### MCP 服务名与工具名
+
+`AGENTS.md` 中的「blackboard 工具」指本项目的黑板工具集。推荐 MCP 服务注册名为 `blackboard`，CLI 可执行文件名为 `gitboard`，MCP 工具名为 `board_read`、`board_search`、`board_inspect`、`board_claim`、`board_publish`、`board_handoff`、`board_complete`。不同 MCP 客户端可能在工具名前加服务名前缀（例如 Claude Code / Codex 中显示为 `mcp__blackboard__board_read`，若服务名注册为 `gitboard` 则为 `mcp__gitboard__board_read`），指向的是同一组 `board_*` 工具。CLI 兜底方式是在目标克隆目录执行 `node /绝对路径/dist/index.mjs <action> '<JSON>'`（或设环境变量 `BOARD_REPO` 后运行 MCP）。

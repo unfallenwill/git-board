@@ -11,9 +11,12 @@ function normalize(input: unknown) {
   const args: Record<string, unknown> = { ...input }
   if (typeof args.limit === 'string' && /^[1-9]\d{0,2}$/.test(args.limit))
     args.limit = Number(args.limit)
-  for (const key of ['peek', 'active'])
+  for (const key of ['peek', 'active']) {
     if (args[key] === 'true' || args[key] === 'false')
       args[key] = args[key] === 'true'
+    else if (args[key] === '1' || args[key] === 1) args[key] = true
+    else if (args[key] === '0' || args[key] === 0) args[key] = false
+  }
   if (typeof args.commit === 'string') args.commit = args.commit.toLowerCase()
   return args
 }
@@ -30,21 +33,28 @@ async function invoke(action: Action, input: unknown) {
           expected:
             field === 'id' && fields.has('claim')
               ? 'Use claim instead of id'
-              : 'Remove this field',
+              : field === 'claim' && action === 'inspect'
+                ? 'Use id (event UUID) instead of claim for inspect'
+                : 'Remove this field',
         }))
       const field = issue.path.join('.') || '$'
+      const missingReplyTo =
+        field === 'replyTo' && (input as Record<string, unknown>).kind === 'reply'
       return [
         {
           field,
           issue: issue.message,
-          expected: fields.get(field)?.description ?? 'JSON object',
+          expected: missingReplyTo
+            ? 'Existing parent event.id UUID (required when kind="reply")'
+            : fields.get(field)?.description ?? 'JSON object',
         },
       ]
     })
     return {
       ok: false,
       code: 'INVALID',
-      message: 'Correct the listed fields and retry.',
+      message: 'Invalid arguments: correct the listed fields and retry.',
+      hint: 'INVALID means bad argument shape (unlike INVALID_COMMIT, which means an unpushed or unknown code SHA). Run `<command> --help` for the schema.',
       errors,
     }
   }
@@ -104,6 +114,7 @@ for (const action of Object.keys(inputs) as Action[]) {
             ok: false,
             code: 'INVALID',
             message: 'Pass one valid JSON object with double-quoted keys.',
+            hint: 'Example: publish \'{"kind":"question","text":"..."}\' (shell-quote JSON with single quotes).',
             errors: [
               { field: '$', issue: String(error), expected: 'JSON object' },
             ],

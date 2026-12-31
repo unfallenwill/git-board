@@ -21,6 +21,27 @@ const tools = (Object.keys(inputs) as Action[]).map((action) => ({
 }))
 type Invoke = (action: Action, input: unknown) => Promise<{ ok: boolean }>
 
+// requestId is always identical to event.id in v1 events (parseEvent enforces
+// equality), so dropping it from MCP event payloads saves tokens without
+// losing information. Keep event.hash: PROTOCOL.md documents it as the board
+// commit identifier.
+function stripRequestId(event: unknown) {
+  if (!event || typeof event !== 'object') return event
+  const data = (event as { data?: unknown }).data
+  if (!data || typeof data !== 'object' || !('requestId' in data)) return event
+  const { requestId: _ignored, ...rest } = data as Record<string, unknown>
+  return { ...event, data: rest }
+}
+
+function forStructuredContent(result: Record<string, unknown>) {
+  const slim: Record<string, unknown> = { ...result }
+  if ('event' in slim) slim.event = stripRequestId(slim.event)
+  if (Array.isArray(slim.events)) slim.events = slim.events.map(stripRequestId)
+  if (Array.isArray(slim.related))
+    slim.related = slim.related.map(stripRequestId)
+  return slim
+}
+
 export async function serve(invoke: Invoke) {
   const transport = new StdioServerTransport()
   // Serialize SQLite transactions, while discovery and ping stay responsive.
@@ -112,9 +133,14 @@ export async function serve(invoke: Invoke) {
       })
     if (method === 'ping') return complete({})
     if (method === 'tools/list') return complete({ tools })
-    if (method !== 'tools/call') return fail(-32601, 'Method not found')
+    if (method !== 'tools/call')
+      return fail(-32601, `Method not found: ${method}`, {
+        hint: 'Use tools/list and tools/call (after initialize, or with 2026-07-28 request _meta).',
+      })
     if (!tools.some((tool) => tool.name === params.name))
-      return fail(-32602, 'Unknown tool')
+      return fail(-32602, `Unknown tool: ${String(params.name)}`, {
+        validTools: tools.map((tool) => tool.name),
+      })
     const action = String(params.name).slice(6) as Action
     const call = pending.then(() =>
       invoke(action, params.arguments === undefined ? {} : params.arguments),
@@ -124,21 +150,16 @@ export async function serve(invoke: Invoke) {
       () => {},
     )
     const result = await call
-    // Text-only clients still get IDs and short messages. Keep large
-    // patches and long threads in the structured channel only.
-    const summary = JSON.stringify(result, (key, value) => {
-      if (key === 'patch') return '[see structuredContent.patch]'
-      if (key === 'hash' || key === 'v') return undefined
-      if (key === 'requestId' && result.ok) return undefined
-      return value
-    })
-    const text =
-      summary.length <= 2048
-        ? summary
-        : summary.slice(0, 2048) + '… (full result in structuredContent or CLI)'
+    // Clients that support structured output (Claude Code, Codex) feed
+    // structuredContent to the model. Keep content[0].text as valid JSON at
+    // all sizes (never slice JSON strings) and omit only large patches so
+    // text-only consumers and JSON.parse callers stay safe.
+    const text = JSON.stringify(result, (key, value) =>
+      key === 'patch' ? '[omitted in text; see structuredContent.patch]' : value,
+    )
     return complete({
       isError: !result.ok,
-      structuredContent: result,
+      structuredContent: forStructuredContent(result),
       content: [{ type: 'text', text }],
     })
   }
