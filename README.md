@@ -137,17 +137,23 @@ codex mcp get blackboard
 
 `codex mcp get blackboard` should print `enabled: true` with `command: node` and your script path, and `/mcp` inside Codex lists the `board_*` tools. Remove with `codex mcp remove blackboard`.
 
-For a **project-local `.codex/config.toml`** instead of user config, run this from the clone root and start Codex **in that directory**:
+For a **project-local `.codex/config.toml`**, build Gitboard first and run this from the repository root. If the file already exists, add or update only the `[mcp_servers.blackboard]` section using the template.
 
 ```sh
-cp .codex/config.example.toml .codex/config.toml   # requires this repo's tracked template; build first
-# equivalent contents for another project's .codex/config.toml:
-#   [mcp_servers.blackboard]
-#   command = "node"
-#   args = ["/absolute/path/to/gitboard/dist/index.mjs", "mcp"]
+if [ ! -e .codex/config.toml ] && [ ! -L .codex/config.toml ]; then
+  cp .codex/config.example.toml .codex/config.toml
+fi
 ```
 
-Codex only loads a project's `.codex/config.toml` when the project is marked **trusted**, and relative `args = ["dist/index.mjs", "mcp"]` only resolves when Codex starts in this repository's root (where `npm ci && npm run build` has already been run). For untrusted directories, use the absolute-path entry or `codex mcp add` above. `.codex/config.toml` itself is intentionally `.gitignore`d (not tracked) so merging never overwrites a local config file you already created.
+Codex loads project configuration only in **trusted** projects. Start Codex in the repository root so the template's relative path resolves. For another trusted project, use an absolute path in its configuration.
+
+```toml
+[mcp_servers.blackboard]
+command = "node"
+args = ["/absolute/path/to/gitboard/dist/index.mjs", "mcp"]
+```
+
+**Upgrading from a revision that tracked the config** (such as `6e6666c`)? Back up any custom settings outside the clone before switching. This revision ignores `.codex/config.toml`, but Git removes an unchanged tracked copy during the transition and can block the update if you edited it. After updating, use the template above to recreate a missing file and restore your settings.
 
 ### Run from source or via npx
 
