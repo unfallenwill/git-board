@@ -37,9 +37,11 @@ const args = process.argv.slice(2)
 const op = args[0]
 const input = (() => { try { return JSON.parse(args[1] ?? '{}') } catch { return {} } })()
 const callReal = (overrideArgs) => spawnSync(process.execPath, [realBin, ...(overrideArgs ?? args)], { encoding: 'utf8', env: process.env })
+let r = callReal()
+let outText = r.stdout ?? ''
+const respond = (obj) => { outText = JSON.stringify(obj) }
 ${body}
-const r = callReal()
-process.stdout.write(r.stdout ?? '')
+process.stdout.write(outText)
 process.stderr.write(r.stderr ?? '')
 process.exit(r.status ?? 1)
 `,
@@ -54,6 +56,7 @@ test('proxy ergonomics passes 6/6 on the current build with zero unexpected fail
   assert.equal(report.summary.completed, 6)
   assert.equal(report.summary.unexpectedFailuresTotal, 0)
   assert.equal(report.summary.probedFailedToRejectTotal, 0)
+  assert.equal(report.summary.errorContractComplete, true)
   for (const s of report.scenarios) {
     assert.equal(s.originChecks.originHistoryAppendOnly, true)
     assert.equal(s.originChecks.gtOriginWritesExactlyMatchReportedOkWrites, true)
@@ -71,8 +74,7 @@ if (op === 'inspect') {
   const r = callReal()
   const o = JSON.parse(r.stdout)
   if (o.ok) { o.related = []; delete o.current }
-  console.log(JSON.stringify(o))
-  process.exit(r.status ?? 0)
+  respond(o)
 }
 `,
   )
@@ -123,8 +125,7 @@ test('proxy ergonomics rejects completing an unpushed commit and ignoring limit 
     'unpushed-accepted',
     `
 if (op === 'complete' && input.verification === 'local only') {
-  console.log(JSON.stringify({ ok: true, event: { id: '00000000-0000-4000-8000-000000000099', agent: process.env.BOARD_AGENT, action: 'complete', data: input, hash: '0'.repeat(40) } }))
-  process.exit(0)
+  respond({ ok: true, event: { id: '00000000-0000-4000-8000-000000000099', agent: process.env.BOARD_AGENT, action: 'complete', data: input, hash: '0'.repeat(40) } })
 }
 `,
   )
@@ -140,14 +141,84 @@ if (op === 'search' && input.limit !== undefined) {
   const clean = Object.assign({}, input)
   delete clean.limit
   const r = callReal([op, JSON.stringify(clean)])
-  const o = JSON.parse(r.stdout)
+  const o = JSON.parse(outText)
   o.more = false
-  console.log(JSON.stringify(o))
-  process.exit(0)
+  respond(o)
 }
 `,
   )
   const r5 = runProxy(limitBin, [5])
   assert.equal(r5.summary.completed, 0)
   assert.ok(r5.scenarios[0].failedPolicyChecks.includes('pageOneRespectsLimitAndMore'))
+})
+
+test('proxy ergonomics rejects truncated event text and reversed search order', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gb-ergo-test-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const truncBin = makeFaultyWrapper(
+    dir,
+    'truncate-text',
+    `
+if (outText) {
+  try {
+    const o = JSON.parse(outText)
+    const trunc = (e) => { if (e && e.data && e.data.text) e.data.text = e.data.text.slice(0, 20) }
+    if (o.event) trunc(o.event)
+    if (Array.isArray(o.events)) o.events.forEach(trunc)
+    if (Array.isArray(o.related)) o.related.forEach(trunc)
+    respond(o)
+  } catch {}
+}
+`,
+  )
+  const rt = runProxy(truncBin, [5])
+  assert.equal(rt.summary.completed, 0)
+  assert.ok(rt.scenarios[0].failedOriginChecks.includes('gtReturnedEventsMatchOriginContent'))
+
+  const revBin = makeFaultyWrapper(
+    dir,
+    'reverse-order',
+    `
+if (outText) {
+  try {
+    const o = JSON.parse(outText)
+    if (Array.isArray(o.events)) o.events.reverse()
+    respond(o)
+  } catch {}
+}
+`,
+  )
+  const rr = runProxy(revBin, [5])
+  assert.equal(rr.summary.completed, 0)
+  assert.ok(rr.scenarios[0].failedOriginChecks.includes('gtSearchOrderNewestFirst'))
+})
+
+test('proxy ergonomics reports missing error-contract hints and INVALID errors separately', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gb-ergo-test-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const bin = makeFaultyWrapper(
+    dir,
+    'drop-hint-errors',
+    `
+if (outText) {
+  try {
+    const o = JSON.parse(outText)
+    if (o.ok === false) { delete o.hint; delete o.errors }
+    respond(o)
+  } catch {}
+}
+`,
+  )
+  // Scenario 2 probes a designed CONFLICT and otherwise completes its task cleanly.
+  const report = runProxy(bin, [2])
+  assert.equal(report.summary.completed, 1)
+  assert.equal(report.summary.errorContractComplete, false)
+  assert.equal(report.summary.missingHintsTotal, 1)
+  assert.equal(report.summary.missingErrorsTotal, 0)
+  assert.equal(report.scenarios[0].errorContractComplete, false)
+
+  // Scenario 4 triggers INVALID (missing replyTo / bad args) -> missingErrors > 0 as well.
+  const r4 = runProxy(bin, [4])
+  assert.ok(r4.summary.missingErrorsTotal >= 1)
+  assert.equal(r4.summary.errorContractComplete, false)
 })

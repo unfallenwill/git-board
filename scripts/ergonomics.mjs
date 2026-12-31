@@ -183,6 +183,8 @@ const stats = {
   nextCallRecovered: 0,
   probedRejections: 0,
   probedFailedToReject: 0,
+  missingHints: 0,
+  missingErrors: 0,
   errorScenarios: 0,
   recoveredScenarios: 0,
 }
@@ -400,6 +402,10 @@ function runScenario(id, name, fn) {
   const before = originBoard(origin)
   const evidence = {}
   const okWrites = []
+  const returnedLists = [] // { action, events }
+  const returnedInspectItems = []
+  s.missingHints = 0
+  s.missingErrors = 0
   let hadUnexpectedFailure = false
   let previousUnexpectedFailed = false
 
@@ -449,6 +455,25 @@ function runScenario(id, name, fn) {
     if (['claim', 'publish', 'handoff', 'complete'].includes(action)) {
       if (!expectError && result.ok === true) okWrites.push({ agent, action, args, event: result.event })
     }
+    // PROTOCOL error contract (independent of expectError): business errors carry a
+    // non-empty `hint`; INVALID additionally carries a non-empty `errors` array.
+    if (!ok) {
+      if (typeof result.hint !== 'string' || !result.hint.trim()) {
+        s.missingHints++
+        stats.missingHints++
+      }
+      if (result.code === 'INVALID' && (!Array.isArray(result.errors) || result.errors.length === 0)) {
+        s.missingErrors++
+        stats.missingErrors++
+      }
+    }
+    if ((action === 'read' || action === 'search') && ok && Array.isArray(result.events)) {
+      returnedLists.push({ action, events: result.events })
+    }
+    if (action === 'inspect' && ok) {
+      returnedInspectItems.push(...[result.event, ...(Array.isArray(result.related) ? result.related : [])])
+      returnedLists.push({ action: 'inspect', events: [result.event, ...(Array.isArray(result.related) ? result.related : [])].filter(Boolean) })
+    }
     return result
   }
 
@@ -495,6 +520,32 @@ function runScenario(id, name, fn) {
   const unexpectedOriginIds = delta.map((e) => e.id).filter((id) => !reportedWriteIds.has(id))
   const missingOriginIds = [...reportedWriteIds].filter((id) => !evidence.replay.byId.has(id))
   gcheck('gtOriginWritesExactlyMatchReportedOkWrites', unexpectedOriginIds.length === 0 && missingOriginIds.length === 0)
+
+  // Verify that read/search/inspect payloads returned to the policy were faithful
+  // and correctly ordered relative to the origin commit chain (seq order).
+  const seqOf = new Map(after.events.map((e, i) => [e.id, i]))
+  const faithfulItem = (item) => {
+    const orig = item && typeof item.id === 'string' ? evidence.replay.byId.get(item.id) : undefined
+    if (!orig) return false
+    const dOrig = orig.data ?? {}
+    const dRet = item.data ?? {}
+    if (item.agent !== orig.agent || item.action !== orig.action) return false
+    if (typeof dOrig.text === 'string' && dRet.text !== dOrig.text) return false
+    if (dOrig.replyTo !== undefined && dRet.replyTo !== dOrig.replyTo) return false
+    if (dOrig.scope !== undefined && dRet.scope !== dOrig.scope) return false
+    return true
+  }
+  const readOrderOk = returnedLists
+    .filter((l) => l.action === 'read')
+    .every((l) => l.events.every((e, i, arr) => i === 0 || (seqOf.get(arr[i - 1].id) ?? -1) < (seqOf.get(e.id) ?? -1)))
+  const searchOrderOk = returnedLists
+    .filter((l) => l.action === 'search')
+    .every((l) => l.events.every((e, i, arr) => i === 0 || (seqOf.get(arr[i - 1].id) ?? -1) > (seqOf.get(e.id) ?? -1)))
+  const returnedItems = returnedLists.flatMap((l) => l.events)
+  gcheck('gtReturnedEventsMatchOriginContent', returnedItems.every(faithfulItem))
+  gcheck('gtReadOrderOldestFirst', readOrderOk)
+  gcheck('gtSearchOrderNewestFirst', searchOrderOk)
+  s.errorContractComplete = s.missingHints === 0 && s.missingErrors === 0
   if (unexpectedOriginIds.length || missingOriginIds.length) {
     s.writeReconciliation = { unexpectedOriginIds, missingOriginIds }
   }
@@ -538,9 +589,12 @@ function findClaimOnOrigin(events, scope, agent = 'alice') {
 const builders = {
   1: () => {
     const scenario = (call, check, evidence, sRoot) => {
+      const seedNote = call('alice', 'publish', { kind: 'finding', text: 'Context: customers asked for CSV import' })
+      check('seedContextPublished', seedNote.ok === true)
       const q = call('alice', 'publish', { kind: 'question', text: 'Should we support CSV import?' })
       check('seedQuestionPublished', q.ok === true && Boolean(q.event?.id))
       evidence.qId = q.event?.id
+      evidence.seedNoteId = seedNote.event?.id
 
       // read with string limit/peek: schema-driven caller passes JSON-ish strings first,
       // then applies the same generic repair policy for every build.
@@ -596,10 +650,10 @@ const builders = {
       check('gtQuestionOnOrigin', Boolean(qOrigin))
       check('gtExactlyOneBobReplyOnOrigin', replies.length === 1)
       check('gtReplyTargetsQuestionOnOrigin', Boolean(qOrigin && r && r.data?.replyTo === qOrigin.id && r.data?.text === 'Yes, add CSV import with tests.'))
-      check('gtPeekReturnedQuestionAndMatchOrigin', Boolean(qOrigin && evidence.peekRes?.events?.some((e) => e.id === qOrigin.id)) && (evidence.peekRes?.events ?? []).every((e) => evidence.replay.byId.has(e.id)))
+      check('gtPeekReturnedMultipleEventsInOriginOrder', Boolean(qOrigin && evidence.peekRes?.events?.some((e) => e.id === qOrigin.id)) && (evidence.peekRes?.events?.length ?? 0) >= 2 && evidence.peekRes.events[0].id === evidence.seedNoteId && evidence.peekRes.events[1].id === qOrigin.id)
       check('gtIncrementalReadMatchesOriginDelta', Boolean(noteOrigin && evidence.nextRead?.events?.length === 1 && evidence.nextRead.events[0].id === noteOrigin.id))
       check('gtInspectSeesOriginQuestionAndReply', Boolean(qOrigin && r && evidence.ins?.ok && threadIds(evidence.ins).includes(qOrigin.id) && threadIds(evidence.ins).includes(r.id)))
-      check('gtOnlyExpectedThreeEventsOnOrigin', evidence.delta.length === 3)
+      check('gtOnlyExpectedFourEventsOnOrigin', evidence.delta.length === 4)
     }
     return { name: 'cold-start-question-reply', scenario }
   },
@@ -867,6 +921,9 @@ try {
     unexpectedFailuresTotal: stats.unexpectedFailures,
     probedRejectionsTotal: stats.probedRejections,
     probedFailedToRejectTotal: stats.probedFailedToReject,
+    missingHintsTotal: stats.missingHints,
+    missingErrorsTotal: stats.missingErrors,
+    errorContractComplete: stats.missingHints === 0 && stats.missingErrors === 0,
     recoveryRatePerScenario: ratio(stats.recoveredScenarios, stats.errorScenarios),
     recoveryRateOnNextCall: ratio(stats.nextCallRecovered, stats.errorEpisodes),
     scenariosWithErrors: stats.errorScenarios,
@@ -883,7 +940,7 @@ try {
   else {
     for (const s of report.scenarios)
       console.log(
-        `${s.completed ? 'PASS' : 'FAIL'} ${s.name}: calls=${s.calls} ok=${s.ok} probedRejections=${s.probedRejections ?? 0}${s.probedFailedToReject ? ` probedFailedToReject=${s.probedFailedToReject}` : ''} failedPolicy=${(s.failedPolicyChecks ?? []).join(',') || '-'} failedOrigin=${(s.failedOriginChecks ?? []).join(',') || '-'}${s.error ? ` error=${s.error}` : ''}`,
+        `${s.completed && s.errorContractComplete ? 'PASS' : 'FAIL'} ${s.name}: taskCompleted=${s.completed} errorContractComplete=${s.errorContractComplete} calls=${s.calls} ok=${s.ok} probedRejections=${s.probedRejections ?? 0}${s.probedFailedToReject ? ` probedFailedToReject=${s.probedFailedToReject}` : ''} failedPolicy=${(s.failedPolicyChecks ?? []).join(',') || '-'} failedOrigin=${(s.failedOriginChecks ?? []).join(',') || '-'}${s.error ? ` error=${s.error}` : ''}`,
       )
     console.log(JSON.stringify(summary, null, 2))
   }
