@@ -294,6 +294,8 @@ Reported metrics: scenario task completion (`completed`, checking both `policyCh
 
 These figures measure a fixed scripted policy and proxy scenarios, **not** a live model's natural-language reasoning, and do not cover MCP transport or multi-process write races (those are covered by `test/board.test.mjs`). Passing 6/6 means the six tasks and invariants succeeded on origin, not that every conceivable regression is impossible.
 
+Recorded proxy result on this branch versus `7c9026d` (one `dist/index.mjs` per build): `7c9026d` scored `completed` 5/6 (`meanCallsPerScenario` 8.333, `perCallSuccessRate` 0.7, `unexpectedFailuresTotal` 6) and `errorContractComplete: false` (`missingHintsTotal` 15, `missingErrorsTotal` 9, `meanBytesPerResponse` 336). Current `HEAD` scored `completed` 6/6 (`meanCallsPerScenario` 7.333, `perCallSuccessRate` 0.7955, `unexpectedFailuresTotal` 0) and `errorContractComplete: true` (`missingHintsTotal` 0, `missingErrorsTotal` 0, `meanBytesPerResponse` 381). Baseline `7c9026d` failed scenario 5 on multi-hop `inspect` chain visibility, `more`, and metadata-free query matching (PROTOCOL lines 45–46) and returned string-typed input errors and missing `hint`/`errors` fields contrary to the input-tolerance and error-contract clauses (PROTOCOL lines 43–44).
+
 #### 3. Real-model comparison (`scripts/model-eval.mjs`)
 
 ```sh
@@ -381,6 +383,18 @@ for (const text of ['Yes, because blue triangles.', 'Yes, it improves accessibil
 }
 JS
 ```
+
+#### Recorded real-model run (indicative, single model)
+
+One completed `n=18` run per arm (`--runs=3` on this six-scenario CLI script, model `minimax-cn/DeepSeek-Flash` as answered per turn, interleaved arms on neutral sibling build paths `.../a/dist/index.mjs` and `.../b/dist/index.mjs`) gave:
+
+- All 36 sessions had `valid: true`, zero `agentError` and identical model identity; all 18 pairs matched (`comparison.comparable: true`, `excluded: []`). Completion was **18/18 for both builds** (`completionRateDelta: 0`), and `completedIgnoringWording` equals `completed` on every trial when re-judged offline with the final `verdict`.
+- On the **18 shared successes**, candidate minus baseline (`cliCalls` business calls): baseline mean **4.889** vs candidate **3.889**, `meanDelta = -1.0` call per task (12 pairs used fewer calls with the candidate, 2 used more, 4 tied). By scenario (`baseline → candidate` mean `cliCalls`): s1 `3.00 → 2.67`, s2 `5.00 → 4.00`, s3 `3.67 → 2.33`, s4 `8.33 → 6.33`, s5 `4.67 → 4.00`, s6 `4.67 → 4.00`.
+- Other paired costs: `totalWrapperCalls` `9.444 → 8.500` (`meanDelta = -0.944`), `bashTurns` `7.000 → 6.611` (`-0.389`), `discoveryCalls` `4.556 → 4.611` (`+0.056`), and `totalToolResultBytes` `6928.4 → 8095.2` (`+1166.8` bytes per task: fewer calls, but slightly larger responses). `unexpectedFailuresTotal` was `2` (baseline) vs `1` (candidate). Raw `firstCallSuccessRate` was `1.0` (baseline) vs `0.889` (candidate), while `firstCallSuccessRateExcludingStimulusTasks` was `1.0` for both — both candidate non-successes happened on the deliberate `CONFLICT` / push-rejection stimuli.
+- Conflict recovery was exercised in this run: all 6 conflict-trial sessions (3 per arm) recorded exactly one real `CONFLICT` from claiming the held scope (`attempted: true`), `lookup: true`, and zero `offTool.board` calls. For context, an earlier `n=6` run (before the prompt explicitly required attempting the held scope's claim) had `0` conflicts because both models searched first and replied directly — showing why prompt requirements and `attempted` must agree before comparing conflict scores.
+- An exploratory exact sign-flip permutation test stratified by scenario (enumerating all `8^6 = 262,144` within-scenario label assignments on the paired `cliCalls` deltas) gave two-sided `p ≈ 0.0105` for the observed `−18` sum of differences. It is reported descriptively alongside the deltas, not as a general proof.
+
+Scope of this evidence: it measures **only** this model (`DeepSeek-Flash` via CLI) on these six scenarios, and shows fewer business calls on shared successes at equal completion, with slightly larger response text per task. It is **not** evidence for MCP transport or other models. Two team participants independently recomputed these figures and the permutation `p` value (`2,752 / 262,144 = 0.010498`) from the saved report.
 
 ### Publishing to npm
 
