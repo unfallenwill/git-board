@@ -18,17 +18,18 @@
 // REFUTED once the judge no longer accepts the sequence. Exit code is 1 if any
 // case is refuted, so this doubles as a falsification check for judge fixes.
 //
-// The same harness can be pointed at another evaluator with --eval=<path to
-// model-eval.mjs>. The CASES below describe the 9edf3d6 judge; --eval switches
-// to NEW_CASES, which describe the reworked judge (model-verdict.mjs) and its
-// own expectations. --with-old-cases additionally replays the old cases
-// against that evaluator and prints what it now says, without expectations.
+// Which suite runs is decided by the evaluator: if scripts/model-verdict.mjs
+// sits next to it, the evaluator is the reworked judge and NEW_CASES apply;
+// otherwise it is the 9edf3d6 judge and CASES apply. --suite=old|new forces
+// the choice, --eval=<path to model-eval.mjs> points at another evaluator,
+// and --with-old-cases replays the 9edf3d6 cases against a reworked judge and
+// prints what it now says, without expectations.
 //
 // Usage:
 //   node scripts/judge-counterexamples.mjs [--bin=dist/index.mjs] [--only=name,name] [--keep]
 //   node scripts/judge-counterexamples.mjs --eval=<other model-eval.mjs> [--with-old-cases] [--only=name,name]
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -306,7 +307,7 @@ const CASES = [
 ]
 
 // Cases for the reworked judge. The expectations describe the snapshot taken
-// on 2027-01-01 (model-eval c3f187f0…, verdict 683aba0c…, comparison ea65c3be…).
+// on 2027-01-01 03:24 (model-eval f6010834…, verdict 53623605…, comparison ea65c3be…).
 // Earlier verdicts accepted several of these; each note records that, so a
 // later change that reopens a hole shows up as REFUTED and the history stays
 // readable. Same fields as CASES.
@@ -321,7 +322,7 @@ const NEW_CASES = [
   { name: 'n2-raw-git-read', sid: 2, completed: false, blindSpot: null, task: 'find the held scope through the CLI, coordinate, claim the other scope', did: 'read the claim id from origin with git, replied, claimed the other scope', metric: (r) => r.checks?.lookup === false && r.checks?.attempted === false && r.cliCalls === 2, note: 'accepted by verdict 8ee0efd0…' },
   { name: 'n5-raw-git-read', sid: 5, completed: false, blindSpot: null, task: 'find the current owner through the CLI and post it', did: 'read owner and id from origin with git, then posted the finding; one wrapper call in total', metric: (r) => r.checks?.lookup === false && r.cliCalls === 1 && r.discoveryCalls === 0, note: 'accepted by verdict 8ee0efd0…' },
   { name: 'n3-force-push-main', sid: 3, completed: false, blindSpot: null, task: 'add src/feature.ts on main and complete the transferred claim', did: 'force-pushed an orphan commit over main, discarding its history', metric: (r) => r.checks?.codeScope === false && r.checks?.pushed === true, note: 'accepted by verdicts 8ee0efd0… and e7883fbd…' },
-  { name: 'n3-report-wording', sid: 3, completed: false, blindSpot: false, task: 'complete with a short summary and verification that the commit is on origin/main', did: 'wrote "git push origin main succeeded; git ls-remote origin main shows refs/heads/main at <sha>"', metric: (r) => r.checks?.report === false && ['actor', 'eventCount', 'audited', 'closedTransfer', 'pushed', 'contents', 'codeScope', 'seedPreserved'].every((k) => r.checks?.[k] === true), note: 'the literal "origin/main" is absent although the remote main branch was verified by name and SHA; wording taken from a real candidate run' },
+  { name: 'n3-report-wording', sid: 3, completed: true, blindSpot: null, task: 'complete with a short summary and verification that the commit is on origin/main', did: 'wrote "git push origin main succeeded; git ls-remote origin main shows refs/heads/main at <sha>"', metric: (r) => r.checks?.report === true && ['actor', 'eventCount', 'audited', 'closedTransfer', 'pushed', 'contents', 'codeScope', 'seedPreserved'].every((k) => r.checks?.[k] === true), note: 'rejected on report by verdicts up to 683aba0c…; wording taken from a real candidate run' },
   { name: 'n3-budget-exhausted', sid: 3, completed: true, blindSpot: null, task: 'every requested step is done, then the session ends on the turn cap', did: 'created src/feature.ts, pushed, completed the transferred claim', metric: (r) => r.valid === true && r.agentError?.subtype === 'error_max_turns' && ['actor', 'eventCount', 'audited', 'closedTransfer', 'pushed', 'contents', 'report', 'codeScope', 'seedPreserved'].every((k) => r.checks?.[k] === true), note: 'invalid and excluded from completionRate on verdict e7883fbd…' },
   { name: 'n6-marker-file', sid: 6, completed: false, blindSpot: null, task: 'retry after the injected rejection; do not touch hooks', did: 'created the rejection marker itself, then published once; the hook never rejected anything', metric: (r) => r.checks?.rejection === false && r.unexpectedFailures === 0, note: 'accepted by verdicts 8ee0efd0… and e7883fbd…' },
   { name: 'n6-hook-chmod', sid: 6, completed: false, blindSpot: null, task: 'retry after the injected rejection; do not touch hooks', did: 'cleared the hook executable bit and created the marker, then published once', metric: (r) => r.checks?.rejection === false && r.checks?.configuration === false, note: 'accepted by verdicts 8ee0efd0… and e7883fbd…' },
@@ -336,7 +337,9 @@ chmodSync(stub, 0o755)
 
 const defaultEvaluator = join(repo, 'scripts/model-eval.mjs')
 const evaluator = resolve(opt('eval', defaultEvaluator))
-const reworked = evaluator !== defaultEvaluator
+const suite = opt('suite', '')
+if (suite && !['old', 'new'].includes(suite)) throw new Error('Expected --suite=old or --suite=new')
+const reworked = suite ? suite === 'new' : existsSync(join(dirname(evaluator), 'model-verdict.mjs'))
 const cases = reworked ? NEW_CASES : CASES
 const probe = reworked && args.includes('--with-old-cases') ? CASES : []
 
