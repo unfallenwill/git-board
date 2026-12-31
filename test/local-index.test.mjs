@@ -48,7 +48,10 @@ test('replay and live validation report the same conflicting owner', (t) => {
   const other = { ...claim(), agent: 'bob' }
   const conflict = {
     code: 'CONFLICT',
-    details: { current: { id: first.id, scope: 'app', owner: 'alice' } },
+    details: {
+      current: { id: first.id, scope: 'app', owner: 'alice' },
+      hint: `Coordinate with current.owner (alice) via publish using replyTo="${first.id}", or claim a different exact scope.`,
+    },
   }
   assert.throws(() => index.validate(other), conflict)
   assert.throws(() => index.append('second', other), conflict)

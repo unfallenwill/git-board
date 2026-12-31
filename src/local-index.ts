@@ -119,11 +119,10 @@ export class LocalIndex {
     }
     const current = this.owner(data.scope)
     if (current)
-      throw new BoardError(
-        'CONFLICT',
-        'Scope already claimed. Coordinate with current.owner via publish using replyTo=current.id or choose another scope.',
-        { current },
-      )
+      throw new BoardError('CONFLICT', 'Scope is already claimed by another agent', {
+        current,
+        hint: `Coordinate with current.owner (${current.owner}) via publish using replyTo="${current.id}", or claim a different exact scope.`,
+      })
     return data.scope
   }
 

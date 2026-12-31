@@ -77,9 +77,10 @@ async function invoke(action: Action, input: unknown) {
       code: 'ERROR',
       message:
         e instanceof z.ZodError
-          ? 'Check BOARD_AGENT, board.agent and stored event format. ' +
+          ? 'Invalid agent identity or stored event format. ' +
             e.issues[0].message
           : String(e),
+      hint: 'Check BOARD_AGENT (1-80 ASCII letters/digits/._- starting with alphanumeric), git config board.agent, and that you are inside a git repository with an origin remote.',
     }
   } finally {
     board?.close()
