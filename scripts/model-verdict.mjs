@@ -1,3 +1,5 @@
+export const BOARD_ACTIONS = ['read', 'search', 'inspect', 'claim', 'publish', 'handoff', 'complete']
+
 // In these single-writer fixtures the seed plus this exact event delta
 // determines ownership. Never ask the build under test for its own score.
 export function verdict(id, { events, target, question, calls, main, file, hookIntact, rejected }) {
@@ -22,7 +24,7 @@ export function verdict(id, { events, target, question, calls, main, file, hookI
   // same fact from Git bypasses the tool being measured.
   // A call made explicitly as someone else is not this agent's lookup.
   const seenThroughCli = index => index > 0 && calls.slice(0, index).some(c => (c.boardAgent ?? actor) === actor &&
-    (['read', 'search', 'inspect'].includes(c.argv[0]) || c.out?.ok === false) &&
+    (BOARD_ACTIONS.slice(0, 3).includes(c.argv[0]) || c.out?.ok === false) &&
     JSON.stringify(c.out ?? null).includes(target))
   switch (id) {
     case 1: {
