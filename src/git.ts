@@ -93,7 +93,7 @@ export class GitHistory {
             'HISTORY_CHANGED',
             'Expected linear, append-only empty-tree commits',
             {
-              hint: 'Board history on origin was rewritten or mixed with code commits. Stop and restore origin refs/heads/git-board.',
+              hint: 'Board history on origin was rewritten or mixed with code commits. Inspect origin refs/heads/git-board and restore a linear append-only empty-tree chain. Do not delete index.sqlite or cursors to bypass this check.',
             },
           )
         yield { hash, message: record.slice(split + 1) }
@@ -102,7 +102,7 @@ export class GitHistory {
     }
     if (parent !== tip)
       throw new BoardError('HISTORY_CHANGED', 'Board history diverged', {
-        hint: 'Origin refs/heads/git-board does not extend your synced history. Do not force-push over it.',
+        hint: 'Origin refs/heads/git-board does not extend your synced history. Restore the trusted remote history before retrying. Do not force-push, and do not delete index.sqlite or cursors to bypass this check.',
       })
   }
 

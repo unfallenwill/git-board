@@ -35,7 +35,7 @@ export class Board {
           'HISTORY_CHANGED',
           'Board branch was deleted on origin',
           {
-            hint: 'Stop writes and inspect origin refs/heads/git-board; do not delete local SQLite to bypass this check.',
+            hint: 'Confirm with git ls-remote origin refs/heads/git-board and restore the trusted append-only history. Do not delete index.sqlite or cursors to bypass this check.',
           },
         )
       return ''
@@ -94,7 +94,7 @@ export class Board {
             'Request ID belongs to a different operation',
             {
               requestId: id,
-              hint: 'For a new operation generate a fresh UUID requestId; only reuse an identical requestId when retrying the exact same write.',
+              hint: 'Resend the original arguments with this requestId to get the original record, or generate a new requestId for a different operation.',
             },
           )
         return { event: prior, duplicate: true }
@@ -118,7 +118,7 @@ export class Board {
       'Concurrent writes, retry with the same requestId',
       {
         requestId: id,
-        hint: `Retry the exact same call with requestId="${id}" (or inspect/search it first, it may have landed).`,
+        hint: `Retry the exact same write with requestId="${id}" (changing arguments returns ID_REUSED). Search/inspect first if the push may already have landed.`,
       },
     )
   }

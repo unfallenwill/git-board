@@ -314,6 +314,7 @@ test('a rewritten history fails closed, preserving local consumption state', asy
     false,
   )
   assert.equal(failure.code, 'HISTORY_CHANGED')
+  assert.match(failure.hint, /Do not .*index\.sqlite/i)
   assert.equal(readFileSync(cursor, 'utf8'), before)
   assert.equal(
     git(origin, 'rev-parse', 'git-board'),
