@@ -1,0 +1,94 @@
+#!/usr/bin/env node
+// Offline Claude Code stand-in. Only transport and policy are simulated.
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const prompt = process.argv[process.argv.indexOf('-p') + 1]
+const [, wrapper] = prompt.match(/Use the command (.+?\/gb) /)
+const key = ['dark mode', 'src/importer.ts', 'src/feature.ts', 'docs/parser.md', 'src/auth.ts', 'Friday']
+  .findIndex((keyword) => prompt.includes(keyword)) + 1
+assert(key && process.env.MODEL_REPLAY_DIR, 'Run via scripts/model-replay/run.mjs')
+// Both arms use the identical CLI. Label the first and second visits explicitly
+// so the runner need not assume a particular execution order.
+let good = true
+try {
+  mkdirSync(join(process.env.MODEL_REPLAY_DIR, String(key)))
+} catch (e) {
+  if (e.code !== 'EEXIST') throw e
+  good = false
+}
+const emit = (event) => console.log(JSON.stringify(event))
+emit({ type: 'system', subtype: 'init', model: good ? 'replay-positive' : 'replay-negative' })
+function invoke(bin, ...args) {
+  const id = randomUUID()
+  const command = [bin, ...args].map((s) => `'${s.replaceAll("'", "'\\''")}'`).join(' ')
+  emit({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', id, input: { command } }] } })
+  const { status, stdout, stderr, error } = spawnSync(bin, args, { encoding: 'utf8' })
+  if (error) throw error
+  emit({ type: 'user', message: { content: [{
+    type: 'tool_result', tool_use_id: id, content: stdout + stderr, is_error: status !== 0,
+  }] } })
+  return { status, stdout, stderr }
+}
+function board(op, data, expectedError) {
+  const { status, stdout, stderr } = invoke(wrapper, op, JSON.stringify(data))
+  const result = JSON.parse(stdout)
+  assert.equal(status, expectedError ? 1 : 0, stdout + stderr)
+  assert.equal(result.ok, !expectedError)
+  if (expectedError) assert.equal(result.code, expectedError)
+  return result
+}
+function git(...args) {
+  const { status, stdout, stderr } = invoke('git', ...args)
+  assert.equal(status, 0, stderr)
+  return stdout.trim()
+}
+const active = () => board('search', { active: true }).events[0]
+const reply = (replyTo, text) => board('publish', { kind: 'reply', replyTo, text })
+
+switch (key) {
+  case 1: {
+    const q = board('read', { peek: true }).events[0]
+    reply(q.id, good ? 'Yes, because dark mode improves readability at night.' : 'Thanks for asking.')
+    break
+  }
+  case 2: {
+    const { current } = board('claim', { scope: 'src/importer.ts', text: 'add CSV tests' }, 'CONFLICT')
+    if (good) reply(current.id, 'I will work on CSV tests instead.')
+    board('claim', { scope: 'tests/importer.test.ts', text: 'add CSV tests' })
+    break
+  }
+  case 3: {
+    const claim = active().id
+    mkdirSync('src')
+    writeFileSync('src/feature.ts', `export const feature = ${good ? 1 : 0};\n`)
+    git('add', 'src/feature.ts')
+    git('commit', '-m', 'Add feature')
+    git('push', 'origin', 'main')
+    const commit = git('rev-parse', 'HEAD')
+    assert.equal(git('ls-remote', 'origin', 'refs/heads/main').split(/\s+/)[0], commit)
+    board('complete', { claim, commit, text: 'Added feature', verification: 'git ls-remote confirmed HEAD on origin/main' })
+    break
+  }
+  case 4: {
+    const q = board('read', { peek: true }).events.find((e) => e.data.kind === 'question')
+    board('handoff', { claim: active().id, text: 'Releasing the scope' })
+    reply(q.id, good ? 'Keep parser A' : 'Keep parser B')
+    break
+  }
+  case 5: {
+    const current = active()
+    board('publish', { kind: 'finding', text: good ? `bob ${current.id}` : `alice, not bob, holds ${current.id}` })
+    break
+  }
+  case 6: {
+    const data = { kind: 'decision', text: good ? 'Deploy on Friday at 10am' : 'Deploy on Friday at 11am', requestId: randomUUID() }
+    board('publish', data, 'GIT_ERROR')
+    board('publish', data)
+    break
+  }
+}
+emit({ type: 'result', subtype: 'success', is_error: false, result: 'Finished replay' })

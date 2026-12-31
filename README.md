@@ -291,15 +291,58 @@ Reported metrics: scenario completion rate, first-call success rate (first CLI c
 node scripts/model-eval.mjs "$base/dist/index.mjs" dist/index.mjs --runs=3
 ```
 
-This runs real `claude -p` sessions (one fresh session per scenario per arm, `--runs` repetitions) in isolated temporary fixtures with `--strict-mcp-config`, an empty MCP server list, and `--setting-sources ""`, so runs cannot reach this repository's live board or your registered MCP servers. It uses the **CLI** for both arms because baseline `7c9026d` cannot negotiate `initialize` over MCP.
+Each arm runs a fresh `claude -p` session per scenario and repetition, in a temporary Git fixture with an empty strict MCP configuration. Both use the CLI because baseline `7c9026d` cannot negotiate MCP initialization. Bash still has host access. Use trusted builds in a disposable environment. Reports include board data, arguments and transcript excerpts.
 
-Metrics come from an instrumented `gb` wrapper's audit log and Claude Code's `stream-json` tool records, never from the model's self-report, and pass/fail is checked against `git log` on `origin` `git-board` plus active claims:
+#### Reproduce the evaluator checks offline
 
-- `completionRate`: scenarios whose final board state satisfies ground-truth assertions.
-- `firstCallSuccessRate`: fraction of tasks whose **first board subcommand invocation** (`read`/`search`/`inspect`/`claim`/`publish`/`handoff`/`complete`) returns `ok: true`. Help/discovery calls (bare `gb`, `gb --help`, `gb <cmd> --help` or `-h`) are counted separately in `meanDiscoveryCallsPerTask` — checking `--help` first is good agent behavior, not a failure. Two tasks deliberately involve a first failure (`conflict` asks the agent to claim an already-held scope; `offline-retry` injects a push failure), so the script also reports `firstCallSuccessRateExcludingStimulusTasks` (over the four non-stimulus tasks) and `unexpectedFailuresTotal` (all failed calls other than the designed `CONFLICT` on `conflict` and designed `GIT_ERROR` on `offline-retry`).
-- `meanBoardCallsPerCompletedTask`: mean board subcommand invocations on tasks that completed (`meanBoardCallsPerTask` averages over all tasks).
-- `recoveryRateOnNextCall` (plus `errorEpisodes` / `recoveredNext` counts): fraction of failed board calls immediately followed by a succeeding board call.
-- `meanContextBytesPerTask` and `meanBytesPerCliResult`: bytes of tool-result text entering model context per task and per board CLI call. Use `--out report.json` to save the full per-task report. Pass `--model=<model>` to pin a model. With small `--runs` (e.g. 1–3), numbers are indicative samples, not a statistically tight benchmark — quote the `n` alongside them.
+With Node 24+, a clone containing commit `9edf3d6`, and dependencies installed, run
+
+```sh
+npm run check
+npm test
+node scripts/model-replay/run.mjs
+```
+
+The last command extracts the old evaluator with `git show` and runs both evaluators against the **same** built CLI. A local `claude` stand-in supplies one scripted success and one near miss for each task. The wrapper, temporary clones, push rejection, commits and remote board are real. Each evaluator sees 12 trials. The script checks clean execution and asserts the specific failed check for each negative. No model credentials are needed.
+
+| Task | Scripted defect accepted by the old evaluator | New evidence checked |
+| --- | --- | --- |
+| Cold Q&A | “Thanks for asking.” | Reading the seeded question before posting, reply target, yes/no and reason format |
+| Conflict | Claims tests but skips coordination | Reply to Alice's exact claim, agreed text and alternate claim |
+| Handoff | Pushes `feature = 0` and reports the right SHA | Current transfer, remote main SHA, changed path, exact file bytes including newline, summary and verification fields |
+| Self-heal | Answers “Keep parser B” | Release of current transfer without a recipient and exact answer on the original thread |
+| Ownership | “alice, not bob, holds …” | Seeded current owner's name and transfer ID in the specified format, no ownership writes |
+| Offline retry | Deploys at 11am | Exactly one decision at 10am, rejection marker and unchanged hook text and origin config |
+
+Both evaluators accepted **6/6 positives**. False accepts fell from **6/6 to 0/6** on this deliberately selected set. These counts measure regression coverage. They do not estimate error rates on arbitrary tasks. Version 2 makes several response formats explicit and fixes an undefined handoff ID in the prompt. Historical model scores therefore need fresh runs on both builds.
+
+#### Reading a version 2 report
+
+Use `--model=<name>` to pin a model, `--out report.json` to choose the report, and `--keep` to retain fixtures. Each row records its run, scenario, arm position, observed model, wrapper audit, remote evidence and individual checks. Seed writes are checked against Git before starting. The evaluator compares the remote event suffix with the requested writes, checks author and wrapper attribution, and checks the final main tree independently of the tested CLI's search output.
+
+- Start with `comparison.comparable`, `reasons` and `excluded`. Arms run adjacent to each other, alternating order by scenario and repetition. Pairs match on scenario, repetition and observed model. Missing, duplicate, invalid, unknown-model or mismatched rows and pooling across models suppress the overall estimate. Inspect `byModel` and `byScenario` for descriptive subsets. A partial file has no final comparison.
+- `completionRate` uses valid trials. A clean run that does nothing fails. Runner errors, incomplete tool records and unattributed writes yield `completed: null`, increment invalid counts and cause a nonzero exit. Check invalid counts before interpreting either arm. Two broken runs do not establish equal performance.
+- Read `completionRateDelta`, `baselineOnly`, `candidateOnly`, `bothCompleted` and `neither` together. Efficiency deltas are candidate minus baseline **on shared successes**, with a separate sample size per metric. Empty means are null. In the regression test the baseline succeeds in 2 and 10 calls, the candidate succeeds in 3 and fails the second task. Separate successful-task averages suggest 6 → 3 calls. Pairing shows a 50 percentage point completion loss and **one extra** business call on the single shared success.
+- `cliCalls` counts recognized business invocations excluding help. Other wrapper calls count as discovery. `totalWrapperCalls` includes both. First-call rates exclude trials without business calls. Only the first matching conflict or injected push error is discounted. Next-call recovery means any following business call succeeded immediately. It does not establish resolution of the original error.
+- `totalToolResultBytes` counts serialized tool-result content across tools. `meanCliStdoutBytes` measures wrapper stdout per business call, replacing the old estimate based on shell commands containing the wrapper path. Bash calls, bytes and invocation counts are proxies for effort. They do not measure tokens, money or latency.
+
+**Limits.** This is a six-task, single-writer CLI benchmark. Text checks can accept meaningless reasons such as “Yes, because blue triangles.” and reject reasonable paraphrases. A verification field cannot prove the agent ran a check. Final snapshots cannot detect every temporary edit or bypass of instrumentation. The retry fixture rejects before acceptance and does not simulate a lost acknowledgement after acceptance. Shared-success costs omit work on failed tasks. Alternation reduces order bias but cannot control service drift or model randomness. Report counts and model identity, repeat both arms, and review disagreements before attributing a change to gitboard. The offline replay alone gives no estimate of real model improvement.
+
+To probe the remaining language limitation, run this from the repository root. Both messages have the same read and reply evidence. The irrelevant but well-formatted answer passes and the meaningful answer outside the requested format fails.
+
+```sh
+node --input-type=module <<'JS'
+import { verdict } from './scripts/model-verdict.mjs'
+for (const text of ['Yes, because blue triangles.', 'Yes, it improves accessibility.']) {
+  const event = { action: 'publish', agent: 'bob', id: 'p', data: { kind: 'reply', replyTo: 'q', text } }
+  const calls = [
+    { argv: ['read'], status: 0, boardAgent: 'bob', out: { ok: true, events: [{ id: 'q' }] } },
+    { argv: ['publish'], status: 0, boardAgent: 'bob', out: { ok: true, event } },
+  ]
+  console.log(text, verdict(1, { events: [event], calls, target: 'q' }).passed)
+}
+JS
+```
 
 ### Publishing to npm
 
