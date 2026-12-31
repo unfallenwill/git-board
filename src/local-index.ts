@@ -45,8 +45,7 @@ export class LocalIndex {
 
   private find(id: string) {
     return this.db.prepare('SELECT * FROM events WHERE id=?').get(id) as
-      | Row
-      | undefined
+      Row | undefined
   }
 
   private owner(scope: string) {
@@ -61,13 +60,18 @@ export class LocalIndex {
     const { data, agent } = event
     if ('claim' in data) {
       const previous = this.find(data.claim)
-      if (!previous?.scope) throw new BoardError('NOT_FOUND', 'Unknown claim')
+      if (!previous?.scope)
+        throw new BoardError(
+          'NOT_FOUND',
+          'Search active=true and use the current event.id as claim',
+          { claim: data.claim },
+        )
       const current = this.owner(previous.scope)
       if (current?.id !== data.claim || current.owner !== agent)
         throw new BoardError(
           'STALE_CLAIM',
-          'A current claim owned by this agent is required',
-          { current },
+          'Check current.owner. Only that agent can retry with current.id as claim. If closed, claim again.',
+          { claim: data.claim, current: current ?? null },
         )
       if ('to' in data && data.to === agent)
         throw new BoardError('INVALID', 'Cannot transfer to yourself')
@@ -76,12 +80,20 @@ export class LocalIndex {
     if ('kind' in data) {
       const parent = data.replyTo && this.find(data.replyTo)
       if (data.replyTo && !parent)
-        throw new BoardError('NOT_FOUND', 'Unknown reply target')
+        throw new BoardError(
+          'NOT_FOUND',
+          'Search for the parent and use its event.id as replyTo',
+          { replyTo: data.replyTo },
+        )
       return data.scope ?? (parent ? parent.scope : null)
     }
     const current = this.owner(data.scope)
     if (current)
-      throw new BoardError('CONFLICT', 'Scope already claimed', { current })
+      throw new BoardError(
+        'CONFLICT',
+        'Scope already claimed. Coordinate with current.owner via publish using replyTo=current.id or choose another scope.',
+        { current },
+      )
     return data.scope
   }
 
@@ -150,42 +162,68 @@ export class LocalIndex {
     const { scope, agent, query, active, limit } = inputs.search.parse(input)
     const rows = this.db
       .prepare(
-        `SELECT e.*, a.owner FROM events e LEFT JOIN active a ON a.id=e.id
-      WHERE (? IS NULL OR e.scope=?) AND (? IS NULL OR e.agent=?)
-      AND instr(lower(e.body),lower(?)) AND (?=0 OR a.id IS NOT NULL)
-      ORDER BY seq DESC LIMIT ?`,
+        `SELECT e.*, a.owner, a.id AS claimId
+         FROM events e LEFT JOIN active a ON a.scope=e.scope
+         WHERE ($scope IS NULL OR e.scope=$scope)
+           AND ($agent IS NULL OR e.agent=$agent)
+           AND ($active=0 OR a.id=e.id)
+           AND ($query IS NULL OR instr(lower(e.scope),lower($query))
+             OR instr(lower(json_extract(e.body,'$.data.text')),lower($query))
+             OR instr(lower(json_extract(e.body,'$.data.verification')),lower($query)))
+         ORDER BY seq DESC LIMIT $size`,
       )
-      .all(
-        scope ?? null,
-        scope ?? null,
-        agent ?? null,
-        agent ?? null,
-        query ?? '',
-        active ? 1 : 0,
-        limit,
-      )
+      .all({
+        $scope: scope ?? null,
+        $agent: agent ?? null,
+        $active: active ? 1 : 0,
+        $query: query ?? null,
+        $size: limit + 1,
+      })
     return {
-      events: rows.map((row) => ({
+      events: rows.slice(0, limit).map((row) => ({
         ...unpack(row as Row),
         scope: row.scope,
         owner: row.owner,
+        claimId: row.claimId,
       })),
+      more: rows.length > limit,
     }
   }
 
   inspect(input: unknown) {
     const { id } = inputs.inspect.parse(input)
     const row = this.find(id)
-    if (!row) throw new BoardError('NOT_FOUND', 'Unknown event')
-    const event = unpack(row)
-    const related = this.db
-      .prepare('SELECT * FROM events WHERE id=? OR link=? ORDER BY seq')
-      .all(row.link, id) as Row[]
-    const result = {
-      event,
-      related: related.map(unpack),
+    if (!row)
+      throw new BoardError(
+        'NOT_FOUND',
+        'Search for the event and pass its UUID as id',
+        { id },
+      )
+    // Each link points to an earlier event. Walk up to one root, then
+    // follow indexed child links, including siblings of the selected event.
+    const rows = this.db
+      .prepare(
+        `
+      WITH RECURSIVE ancestors(id,link) AS (
+        SELECT id,link FROM events WHERE id=?
+        UNION ALL SELECT e.id,e.link FROM events e JOIN ancestors a ON e.id=a.link
+      ), thread(id) AS (
+        SELECT id FROM ancestors WHERE link IS NULL
+        UNION ALL SELECT e.id FROM events e JOIN thread t ON e.link=t.id
+      )
+      SELECT e.* FROM thread t JOIN events e ON e.id=t.id WHERE e.id<>? ORDER BY seq
+    `,
+      )
+      .all(id, id) as Row[]
+    const describe = (r: Row) => ({
+      ...unpack(r),
+      parentId: r.link,
+      scope: r.scope,
+    })
+    return {
+      event: describe(row),
+      related: rows.map(describe),
       current: row.scope ? (this.owner(row.scope) ?? null) : null,
     }
-    return result
   }
 }

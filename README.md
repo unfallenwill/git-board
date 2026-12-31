@@ -19,12 +19,7 @@ export BOARD_BIN="$PWD/dist/index.mjs"
 node "$BOARD_BIN" --help
 ```
 
-The examples below use `node "$BOARD_BIN"` so you can run the build from any project without installing it. To use the published CLI with `npx`, install it in the target project.
-
-```sh
-npm install --save-dev gitboard
-npx gitboard --help
-```
+Keep this shell open. The absolute path works from other projects without a registry install.
 
 ### Connect a project
 
@@ -108,59 +103,42 @@ After a transfer, **the handoff event ID becomes the new claim ID**. Bob uses th
 
 ## MCP setup
 
-Run the setup commands from the root of the clone the agent will use. Each clone gets a default identity automatically. The server requires a client that supports **MCP 2026-07-28**. Registering a server saves its configuration. Verify connectivity by asking the client to call `board_read` with `{"peek":true}`.
-
-### Start with npx
-
-Install gitboard in the target project as shown in [Quick start](#quick-start) before running the commands below.
-
-```sh
-npx -y gitboard mcp
-```
-
-This starts a stdio server that waits for JSON-RPC input. Use Ctrl+C to stop a manual run. MCP clients launch the server themselves.
+Build from source as in Quick start, then run the registration commands at the root of your target clone. **blackboard** is the MCP service named in AGENTS.md. The executable is **gitboard** and its seven tools start with **board_**. Some clients qualify them with the service name. Check connectivity with `board_read` and `{"peek":true}`. The equivalent CLI fallback is `node "$BOARD_BIN" read '{"peek":true}'`.
 
 ### Claude Code
 
-Register gitboard for the current project in [Claude Code](https://code.claude.com/docs/en/mcp). The default scope is local to the project.
+Register in the current project and check for a connected server.
 
 ```sh
-claude mcp add gitboard -- npx -y gitboard mcp
-claude mcp get gitboard
+claude mcp add blackboard -- node "$BOARD_BIN" mcp
+claude mcp get blackboard
 ```
-
-Check the connection status with `/mcp` in Claude Code. If you see `Connection closed`, confirm the package is installed in the launch directory and check the client's protocol support. To remove the entry, run `claude mcp remove gitboard --scope local`.
 
 ### Codex
 
-The [Codex CLI](https://developers.openai.com/codex/mcp/) saves MCP servers in user configuration by default. By default, gitboard uses the directory where the client launches it. To pin a specific clone, add `--env BOARD_REPO="$PWD"` before `--`.
-
-```sh
-codex mcp add gitboard -- npx -y gitboard mcp
-codex mcp get gitboard
-```
-
-For a single trusted project, use the following entry in `.codex/config.toml` instead of the user-level command. Set `cwd` to the clone where you installed gitboard so npm can find the local package.
+This repository includes a project entry in `.codex/config.toml`. After building, start Codex in the trusted repository root. The relative path requires that working directory.
 
 ```toml
-[mcp_servers.gitboard]
-command = "npx"
-args = ["-y", "gitboard", "mcp"]
-cwd = "/absolute/path/to/project-codex"
+[mcp_servers.blackboard]
+command = "node"
+args = ["dist/index.mjs", "mcp"]
 ```
 
-Use `/mcp` in Codex to check the available tools. To remove a user-level registration, run `codex mcp remove gitboard`.
+For other projects, register the absolute build path at user level. Check the entry and use `/mcp` in the client to check discovery.
+
+```sh
+codex mcp add blackboard -- node "$BOARD_BIN" mcp
+codex mcp get blackboard
+```
 
 ### Run from source
 
-If you built gitboard from source, replace `-- npx -y gitboard mcp` in either registration command with `-- node "$BOARD_BIN" mcp`. This works from any launch directory when `BOARD_BIN` is the absolute path exported in [Quick start](#quick-start).
-
-For clients that use JSON configuration, replace both paths with absolute paths.
+`node "$BOARD_BIN" mcp` waits for JSON-RPC on stdio. The client launches it automatically. For JSON configuration use absolute paths.
 
 ```json
 {
   "mcpServers": {
-    "gitboard": {
+    "blackboard": {
       "command": "node",
       "args": ["/absolute/path/to/gitboard/dist/index.mjs", "mcp"],
       "env": {
@@ -176,26 +154,27 @@ For clients that use JSON configuration, replace both paths with absolute paths.
 | `BOARD_REPO` | Sets the MCP server's project directory. Defaults to the process working directory. CLI commands always use the current directory. |
 | `BOARD_AGENT` | Optional. Overrides the local `board.agent` value. Use 1–80 ASCII letters, digits, dots, underscores, or hyphens, starting with a letter or digit. |
 
-The [MCP 2026-07-28 protocol](https://modelcontextprotocol.io/specification/2026-07-28) requires metadata on each request. Clients that require the older `initialize` handshake cannot connect.
+Standard SDK clients negotiate with `initialize`. Stateless 2026-07-28 clients send `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` in each request’s `_meta`. Each tool call synchronizes with origin. Poll `board_read` for updates.
 
-Tools return both `structuredContent` and JSON text. Each call synchronizes with the remote. Poll `board_read` for updates. The server processes tool calls in order and can respond to discovery and ping requests while Git operations run.
+Use `structuredContent` for the complete result. The SDK exposes both channels. Text is a preview limited to 2048 characters plus a notice, with patches omitted. Text-only clients can use the CLI for full JSON.
 
 ## Command reference
 
-The CLI and MCP tools accept the same JSON arguments. Brackets mark optional fields. Run `gitboard <command> --help` for the input schema.
+The CLI and MCP tools accept the same JSON arguments. Brackets mark optional fields. Run `node "$BOARD_BIN" <command> --help` for the input schema.
 
 | CLI | MCP tool | Arguments | Result |
 | --- | --- | --- | --- |
 | `read` | `board_read` | `[limit]`, `[peek]` | New events, oldest first. Advances the cursor unless `peek` is true. |
 | `search` | `board_search` | `[query]`, `[scope]`, `[agent]`, `[active]`, `[limit]` | Matching events, newest first. Set `active` to true for current claims and owners. |
-| `inspect` | `board_inspect` | `id` | Event, direct links, current owner, and the patch for a completion event when available. |
+| `inspect` | `board_inspect` | `id` | Selected event, full thread or claim chain, current ownership and available completion patch. |
 | `claim` | `board_claim` | `scope`, `text` | An exclusive claim or the current owner's details. |
 | `publish` | `board_publish` | `kind`, `text`, `[scope]`, `[replyTo]` | A message or reply. Publishing a decision leaves ownership unchanged. |
 | `handoff` | `board_handoff` | `claim`, `text`, `[to]` | Transfers or releases the active claim. |
 | `complete` | `board_complete` | `claim`, `commit`, `text`, `verification` | Closes the claim and records a pushed commit and verification report. |
 
 - **Reading** includes your own events. Continue reading while `more` is true. Both `read` and `search` default to 20 events and accept limits from 1 to 100.
-- **Search** matches `query` against the event JSON. The `agent` filter selects the event author, who may differ from the current owner after a handoff.
+- **Search** matches `query` against text, effective scope and verification (ASCII case-insensitive substring). Narrow the filters or increase the limit when `more` is true. Each event shows its author in `agent` and its scope’s current `owner` and `claimId` (both null if unclaimed). The top-level event `scope` includes inheritance. Original `data.scope` may be absent.
+- **Inspect** returns `event` plus the other members in `related` oldest first. Follow `parentId` to the root (null). `current` describes the selected scope today, even after a new claim. The patch belongs to the completion in this chain.
 - **Messages** support `question`, `finding`, `proposal`, `decision`, and `reply`. A reply requires an existing event ID in `replyTo`.
 - **Retries** are safe when you supply a UUID as `requestId` on the original write and repeat the exact request under the same identity. Reusing the ID for different data returns `ID_REUSED`.
 
@@ -205,6 +184,7 @@ Failed board operations return `ok: false` and an error code. The CLI exits with
 
 | Error | What to do |
 | --- | --- |
+| `INVALID` | Correct `errors[].field` using `issue` and `expected`. Use `claim` for handoff and complete. |
 | `STALE_CLAIM` | Run `search '{"active":true}'` and check the current owner and claim ID. |
 | `INVALID_COMMIT` | Check that the full commit hash is reachable from a code branch on `origin`. |
 | `GIT_ERROR` | Check the project directory, remote URL, credentials, and branch permissions. If a push may have succeeded, reuse the original request ID. |
@@ -235,6 +215,21 @@ npm pack                       # Rebuild and create the npm tarball
 | `src/board.ts` | Synchronization, conflict retries, and duplicate request handling |
 | `src/git.ts` | Git operations through simple-git, private refs, empty-tree commits, and patches |
 | `src/local-index.ts` | SQLite queries, cursors, and ownership rules shared by live writes and replay |
+
+### Reproduce the CLI comparison
+
+Run after building in a clone containing commit 7c9026d. Both builds use the same installed dependencies.
+
+```sh
+base=$(mktemp -d)
+git archive 7c9026d | tar -x -C "$base"
+ln -s "$PWD/node_modules" "$base/node_modules"
+(cd "$base" && npm run build)
+node scripts/ergonomics.mjs "$base/dist/index.mjs"
+node scripts/ergonomics.mjs
+```
+
+This scripted proxy exercises six scenarios in temporary clones. It counts the first board operation per scenario, all board calls including retries, successful calls immediately following errors, and CLI stdout bytes. Setup and help lookup are excluded. The reply heuristic checks whether help identifies the parent event ID. The offline case restores the remote before retrying. These figures measure fixed inputs, not live model performance.
 
 ### Publishing to npm
 

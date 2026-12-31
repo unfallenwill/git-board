@@ -42,9 +42,12 @@ export class Board {
 
   private async inspect(input: unknown) {
     const result = this.index.inspect(input)
-    if (!('commit' in result.event.data)) return result
+    const completion = [result.event, ...result.related].find(
+      (e) => e.action === 'complete',
+    )
+    if (!completion || !('commit' in completion.data)) return result
     try {
-      const patch = await this.history.patch(result.event.data.commit)
+      const patch = await this.history.patch(completion.data.commit)
       return {
         ...result,
         patch: patch.slice(0, maxPatch),

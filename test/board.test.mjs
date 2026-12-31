@@ -272,10 +272,13 @@ test('modern stdio accepts self-contained requests and rejects missing metadata'
   )
   assert.deepEqual(replies[1].result.supportedVersions, ['2026-07-28'])
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
-  assert.deepEqual(replies[1].result._meta['io.modelcontextprotocol/serverInfo'], {
-    name: pkg.name,
-    version: pkg.version,
-  })
+  assert.deepEqual(
+    replies[1].result._meta['io.modelcontextprotocol/serverInfo'],
+    {
+      name: pkg.name,
+      version: pkg.version,
+    },
+  )
   assert.equal(replies[1].result.ttlMs, 0)
   assert.equal(replies[1].result.cacheScope, 'private')
   assert.equal(replies[2].result.tools.length, 7)
@@ -372,4 +375,133 @@ test('explicit identities take precedence without changing local config', async 
   )
   assert.equal((await call(a, 'publish', message)).event.agent, 'alice')
   assert.equal(git(a, 'config', '--local', 'board.agent'), 'local-user')
+})
+
+test('SDK handshake, self-describing tools and full claim context without duplicate patches', async (t) => {
+  const { a, b } = fixture(t)
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
+  const client = new Client({ name: 'test', version: '1' })
+  await client.connect(
+    new StdioClientTransport({
+      command: 'bash',
+      args: ['-c', 'cat | "$@" | cat', '_', process.execPath, bin, 'mcp'],
+      cwd: b,
+      env: { ...env, BOARD_AGENT: 'bob' },
+    }),
+  )
+  t.after(() => client.close())
+  const { tools } = await client.listTools()
+  assert.equal(tools.length, 7)
+  for (const tool of tools) {
+    const help = execFileSync(
+      'bash',
+      [
+        '-o',
+        'pipefail',
+        '-c',
+        '"$@" | cat',
+        '_',
+        process.execPath,
+        bin,
+        tool.name.slice(6),
+        '--help',
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    for (const [key, field] of Object.entries(tool.inputSchema.properties)) {
+      assert.ok(field.description, tool.name + '.' + key)
+      assert.ok(help.includes(JSON.stringify(field.description)))
+    }
+  }
+  const invoke = (name, args) =>
+    client.callTool({ name: 'board_' + name, arguments: args })
+  const scope = 'parser'
+  const first = (await call(a, 'claim', { scope, text: 'work' })).event
+  const transfer = (
+    await call(a, 'handoff', { claim: first.id, to: 'bob', text: 'continue' })
+  ).event
+  const page = (await invoke('search', { scope, limit: '1' })).structuredContent
+  assert.equal(page.more, true)
+  const history = (await invoke('search', { scope, active: 'false' }))
+    .structuredContent
+  assert.equal(history.more, false)
+  assert.equal(history.events[1].owner, 'bob')
+  assert.equal(history.events[1].claimId, transfer.id)
+  assert.equal(history.events[1].agent, 'alice')
+  for (const query of ['text', 'claim'])
+    assert.deepEqual(
+      (await invoke('search', { query })).structuredContent.events,
+      [],
+    )
+  const patchText = 'payload'.repeat(10000)
+  writeFileSync(join(a, 'app'), patchText)
+  git(a, 'commit', '-am', 'large')
+  git(a, 'push', 'origin', 'main')
+  const commit = git(a, 'rev-parse', 'HEAD')
+  const data = {
+    text: 'done',
+    verification: 'checked',
+    commit: commit.toUpperCase(),
+    requestId: randomUUID(),
+  }
+  const invalid = await invoke('complete', { ...data, id: transfer.id })
+  assert.ok(invalid.isError)
+  assert.ok(
+    invalid.structuredContent.errors.some(
+      (e) => e.field === 'id' && e.expected.includes('claim'),
+    ),
+  )
+  const done = (await invoke('complete', { ...data, claim: transfer.id }))
+    .structuredContent
+  assert.equal(done.event.data.commit, commit)
+  assert.equal(
+    (await call(b, 'complete', { ...data, commit, claim: transfer.id }))
+      .duplicate,
+    true,
+  )
+  const result = await invoke('inspect', { id: first.id })
+  const { patch, truncated, related, current } = result.structuredContent
+  assert.equal(current, null)
+  assert.equal(truncated, true)
+  assert.equal(patch.length, 64000)
+  assert.deepEqual(
+    related.map((e) => e.parentId),
+    [first.id, transfer.id],
+  )
+  assert.doesNotMatch(result.content[0].text, /payload/)
+  assert.equal(
+    (await call(a, 'search', { query: 'CHECKED' })).events[0].id,
+    done.event.id,
+  )
+})
+
+test('reply tree includes ancestors, siblings and inherited scopes', async (t) => {
+  const { a, b } = fixture(t)
+  const post = async (cwd, args) =>
+    (await call(cwd, 'publish', { kind: 'reply', text: 'note', ...args })).event
+      .id
+  const root = await post(a, { kind: 'question', scope: 'api' })
+  const reply = await post(b, { replyTo: root })
+  const child = await post(a, { replyTo: reply })
+  const sibling = await post(a, { replyTo: root })
+  const { event, related } = await call(b, 'inspect', { id: reply })
+  assert.equal(event.parentId, root)
+  assert.equal(event.scope, 'api')
+  assert.deepEqual(
+    related.map((e) => [e.id, e.parentId]),
+    [
+      [root, null],
+      [child, reply],
+      [sibling, root],
+    ],
+  )
+  assert.equal(
+    (await call(b, 'publish', { kind: 'reply', text: 'missing' }, false))
+      .errors[0].field,
+    'replyTo',
+  )
+  assert.equal(
+    (await call(b, 'read', { peek: 'yes' }, false)).errors[0].field,
+    'peek',
+  )
 })

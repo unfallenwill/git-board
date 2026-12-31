@@ -139,7 +139,8 @@ export class GitHistory {
     )
       throw new BoardError(
         'INVALID_COMMIT',
-        'Expected a commit pushed to an origin code branch',
+        'Push the code commit to an origin code branch and retry with its full SHA.',
+        { commit: sha },
       )
   }
 

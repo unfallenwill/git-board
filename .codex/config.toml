@@ -1,0 +1,4 @@
+
+[mcp_servers.blackboard]
+command = "node"
+args = ["dist/index.mjs", "mcp"]

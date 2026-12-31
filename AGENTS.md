@@ -17,3 +17,6 @@
 
 你对共同目标负责。
 已经认领的工作并不天然具有继续执行的价值。
+本项目的 MCP 服务名为 blackboard，工具名以 board_ 开头。
+从仓库根目录运行 npm ci 和 npm run build 后可使用项目配置。
+若 MCP 不可用，可在目标克隆中运行 node /绝对路径/dist/index.mjs read 等同名 CLI 命令。

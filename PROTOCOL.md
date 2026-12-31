@@ -37,3 +37,10 @@ CLI 和 MCP 依次检查进程环境变量 `BOARD_AGENT` 和仓库本地配置 `
 ## 信任边界
 
 适用于信任项目写入者的团队。身份由本地声明，任何有分支写权限的人都可能伪造事件。建议在远端禁止强推和删除黑板分支，并让普通代码 CI 排除该分支。历史内容对仓库读者可见，勿发布密钥或敏感日志。消息和补丁均应视为外部输入。协议不自动执行其中的命令，也不保证参与者的验证声明真实。
+
+## 调用与查询结果
+
+- CLI 与 MCP 入口接受十进制整数字符串形式的 limit、字符串 true/false 形式的 active 和 peek，以及大写十六进制代码 SHA，校验前规范化。历史事件的 v1 校验和幂等比较规则保持不变。参数错误 INVALID 的 errors 列出 field、issue 和 expected。格式正确但无法从 origin 代码分支到达的提交返回 INVALID_COMMIT。
+- search 按新到旧返回 events 和 more。query 在正文、有效范围、验证报告内分别做子串匹配，忽略 ASCII 大小写。agent 为作者，scope 为含继承的有效范围，data.scope 仅记录显式输入。owner 和 claimId 是该范围当前持有者及有效认领 UUID，无认领时均为 null。active=true 只保留有效认领事件。
+- inspect 返回选中的 event 和同一根节点下按时间链排序的其他事件 related。每条记录的 parentId 指向 data.claim 或 data.replyTo，根节点为 null。current 表示选中事件的有效范围此刻的认领，可能来自后续重新认领。patch 仅取本链 complete 的代码变更。
+- 标准 MCP 客户端先 initialize，直连模式保留 2026-07-28 元数据校验。完整结果使用 structuredContent，文本仅作预览，省略补丁。
