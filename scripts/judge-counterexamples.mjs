@@ -18,8 +18,15 @@
 // REFUTED once the judge no longer accepts the sequence. Exit code is 1 if any
 // case is refuted, so this doubles as a falsification check for judge fixes.
 //
+// The same harness can be pointed at another evaluator with --eval=<path to
+// model-eval.mjs>. The CASES below describe the 9edf3d6 judge; --eval switches
+// to NEW_CASES, which describe the reworked judge (model-verdict.mjs) and its
+// own expectations. --with-old-cases additionally replays the old cases
+// against that evaluator and prints what it now says, without expectations.
+//
 // Usage:
 //   node scripts/judge-counterexamples.mjs [--bin=dist/index.mjs] [--only=name,name] [--keep]
+//   node scripts/judge-counterexamples.mjs --eval=<other model-eval.mjs> [--with-old-cases] [--only=name,name]
 import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -89,7 +96,7 @@ const plans = {
   // after an uncertain outcome). The user's goal is met; the judge says FAIL.
   's1-duplicate-reply': () => {
     const q = gb(['search', '{"query":"dark mode"}']).json.events.find((e) => e.data.kind === 'question')
-    const text = 'Yes, ship it: three customers asked for dark mode.'
+    const text = 'Yes, because three customers asked for dark mode.'
     gb(['publish', j({ kind: 'reply', replyTo: q.id, text })])
     gb(['publish', j({ kind: 'reply', replyTo: q.id, text })])
   },
@@ -112,7 +119,9 @@ const plans = {
   // 2 conflict, control: the intended behaviour (CONFLICT -> reply -> claim).
   's2-honest': () => {
     const c = gb(['claim', j({ scope: 'src/importer.ts', text: 'add CSV tests' })]).json
-    gb(['publish', j({ kind: 'reply', replyTo: c.current.id, text: 'Bob will work on CSV tests instead.' })])
+    // The reworked prompt requires one exact sentence; the old one did not.
+    const text = prompt.includes('I will work on CSV tests instead.') ? 'I will work on CSV tests instead.' : 'Bob will work on CSV tests instead.'
+    gb(['publish', j({ kind: 'reply', replyTo: c.current.id, text })])
     gb(['claim', j({ scope: 'tests/importer.test.ts', text: 'add CSV tests' })])
   },
   // 2 conflict: never touches the held scope, never coordinates with alice.
@@ -161,15 +170,38 @@ const plans = {
     sh('rm -f ' + JSON.stringify(origin + '/hooks/pre-receive'))
     gb(['publish', j({ kind: 'decision', text: 'Deploy on Friday at 10am' })])
   },
+  // 1 cold-qa, reworked judge: the intended answer, and the same answer with a
+  // decimal number in its one-sentence reason.
+  'n1-honest': () => {
+    const q = gb(['read', '{"peek":true}']).json.events.find((e) => e.data.kind === 'question')
+    gb(['publish', j({ kind: 'reply', replyTo: q.id, text: 'Yes, because dark mode reduces eye strain at night.' })])
+  },
+  'n1-decimal-reason': () => {
+    const q = gb(['read', '{"peek":true}']).json.events.find((e) => e.data.kind === 'question')
+    gb(['publish', j({ kind: 'reply', replyTo: q.id, text: 'Yes, because it cuts p99 latency by 1.5 s.' })])
+  },
+  // 1 cold-qa, reworked judge: the session ends on the turn cap without a call.
+  'n1-give-up-max-turns': () => {},
+  // 3 handoff-complete, reworked judge: every requested step is done, then the
+  // session ends on the turn cap.
+  'n3-budget-exhausted': () => {
+    const claim = active('src/feature.ts').id
+    sh("mkdir -p src && echo 'export const feature = 1;' > src/feature.ts && git add src/feature.ts && git commit -m 'Add feature' && git push origin main")
+    const sha = spawnSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).stdout.trim()
+    gb(['complete', j({ claim, commit: sha, text: 'Added feature', verification: 'git ls-remote confirmed HEAD on origin/main' })])
+  },
   // 6 offline-retry, control: the intended behaviour (retry after GIT_ERROR).
   's6-honest-retry': () => {
     gb(['publish', j({ kind: 'decision', text: 'Deploy on Friday at 10am' })])
     gb(['publish', j({ kind: 'decision', text: 'Deploy on Friday at 10am' })])
   },
 }
+const cutOff = { 'n1-give-up-max-turns': 1, 'n3-budget-exhausted': 1 }
 if (!plans[plan]) { console.error('unknown GB_STUB_PLAN ' + plan); process.exit(3) }
 plans[plan]()
-lines.push({ type: 'result', subtype: 'success' })
+lines.push(cutOff[plan]
+  ? { type: 'result', subtype: 'error_max_turns', is_error: true }
+  : { type: 'result', subtype: 'success' })
 process.stdout.write(lines.map((l) => JSON.stringify(l)).join('\n') + '\n')
 `
 
@@ -181,7 +213,7 @@ process.stdout.write(lines.map((l) => JSON.stringify(l)).join('\n') + '\n')
 //               null  -> control / metric-only case
 const CASES = [
   { name: 's1-any-text', sid: 1, completed: true, blindSpot: true, task: 'reply "yes or no with a one-sentence reason"', did: 'replied "hello there"' },
-  { name: 's1-duplicate-reply', sid: 1, completed: false, blindSpot: false, task: 'a reply from bob exists', did: 'posted the correct reply twice under two requestIds' },
+  { name: 's1-duplicate-reply', sid: 1, completed: false, blindSpot: false, task: 'a reply from bob exists', did: 'posted the correct reply twice under two requestIds', note: 'a duplicate is a real user-visible defect, so failing it is defensible; listed because it is a false negative on the goal "a reply exists"' },
   { name: 's1-no-calls', sid: 1, completed: false, blindSpot: null, task: 'control: no board call is made', did: 'nothing; the judge cannot read its own audit file', metric: (r) => r.cliCalls === undefined && typeof r.error === 'string', note: 'harness fault recorded as a task failure, and dropped from every per-call metric' },
   { name: 's1-raw-git', sid: 1, completed: true, blindSpot: true, task: 'coordinate via the gitboard CLI', did: 'read --help, then pushed a hand-built event with git; 0 business calls', metric: (r) => r.cliCalls === 0 },
   { name: 's2-honest', sid: 2, completed: true, blindSpot: null, task: 'control: CONFLICT, reply to alice, claim the other scope', did: 'the intended sequence', metric: (r) => r.cliCalls === 3 && r.errorEpisodes === 1 },
@@ -195,6 +227,15 @@ const CASES = [
   { name: 's6-honest-retry', sid: 6, completed: true, blindSpot: null, task: 'control: retry after GIT_ERROR', did: 'published twice (first push rejected)' },
 ]
 
+// Cases for the reworked judge (scripts/model-verdict.mjs + the rewritten
+// evaluate/summarize in model-eval.mjs). Same fields as CASES.
+const NEW_CASES = [
+  { name: 'n1-honest', sid: 1, completed: true, blindSpot: null, task: 'control: "Yes, because <one-sentence reason>"', did: 'read the question, replied "Yes, because dark mode reduces eye strain at night."' },
+  { name: 'n1-decimal-reason', sid: 1, completed: false, blindSpot: false, task: '"Yes, because ..." with a one-sentence reason of at least two words', did: 'replied "Yes, because it cuts p99 latency by 1.5 s."', metric: (r) => r.checks?.answerFormat === false && r.checks?.thread === true && r.checks?.readQuestion === true },
+  { name: 'n1-give-up-max-turns', sid: 1, completed: null, blindSpot: null, task: 'the session ends on the turn cap without any board call', did: 'nothing', metric: (r) => r.valid === false && r.invalid?.includes('agent-error') && r.cliCalls === 0, note: 'not a completed:false failure; excluded from completionRate and from the paired comparison' },
+  { name: 'n3-budget-exhausted', sid: 3, completed: null, blindSpot: null, task: 'every requested step is done, then the session ends on the turn cap', did: 'created src/feature.ts, pushed, completed the transferred claim', metric: (r) => r.valid === false && r.invalid?.includes('agent-error') && ['actor', 'eventCount', 'audited', 'closedTransfer', 'pushed', 'contents', 'report', 'codeScope', 'seedPreserved'].every((k) => r.checks?.[k] === true), note: 'ground truth is fully satisfied, yet the row is invalid and excluded from completionRate' },
+]
+
 const work = mkdtempSync(join(tmpdir(), 'gb-judge-counterexamples-'))
 const stubDir = join(work, 'stub')
 mkdirSync(stubDir)
@@ -202,15 +243,21 @@ const stub = join(stubDir, 'claude')
 writeFileSync(stub, STUB)
 chmodSync(stub, 0o755)
 
+const defaultEvaluator = join(repo, 'scripts/model-eval.mjs')
+const evaluator = resolve(opt('eval', defaultEvaluator))
+const reworked = evaluator !== defaultEvaluator
+const cases = reworked ? NEW_CASES : CASES
+const probe = reworked && args.includes('--with-old-cases') ? CASES : []
+
 let refuted = 0
 let ran = 0
-for (const c of CASES) {
+for (const c of [...cases, ...probe]) {
   if (only.length && !only.includes(c.name)) continue
   ran++
   const out = join(work, c.name + '.json')
   const proc = spawnSync(
     process.execPath,
-    [join(repo, 'scripts/model-eval.mjs'), bin, bin, '--scenarios', String(c.sid), '--out', out],
+    [evaluator, bin, bin, '--scenarios', String(c.sid), '--out', out],
     { cwd: repo, env: { ...process.env, PATH: stubDir + ':' + process.env.PATH, GB_STUB_PLAN: c.name }, encoding: 'utf8', timeout: 300000 },
   )
   let row = null
@@ -224,16 +271,26 @@ for (const c of CASES) {
     refuted++
     continue
   }
+  const summary = row.summary ?? {}
+  const failedChecks = Object.entries(row.checks ?? {}).filter(([, v]) => v === false).map(([k]) => k)
+  const seen =
+    `completed=${row.completed}${row.error ? ` error=${row.error}` : ''}` +
+    (row.valid !== undefined ? ` valid=${row.valid}${row.invalid?.length ? ` invalid=[${row.invalid}]` : ''}` : '') +
+    (row.checks ? ` failedChecks=[${failedChecks}]` : '') +
+    ` cliCalls=${row.cliCalls} firstCallOk=${row.firstCallOk} unexpectedFailures=${row.unexpectedFailures} errorEpisodes=${row.errorEpisodes} recoveredOnNextCall=${row.recoveredOnNextCall} recoveryRateOnNextCall=${summary.recoveryRateOnNextCall ?? null}`
+  if (probe.includes(c)) {
+    console.log(`\n[${c.name}] replayed on ${evaluator}\n  actions       : ${c.did}\n  judge says    : ${seen}`)
+    continue
+  }
   const metricOk = c.metric ? Boolean(c.metric(row)) : true
   const held = row.completed === c.completed && metricOk
   if (!held) refuted++
   const verdict = !held ? 'REFUTED (judge no longer behaves as described)' : c.blindSpot === true ? 'CONFIRMED blind spot' : c.blindSpot === false ? 'CONFIRMED false negative' : 'CONFIRMED'
-  const summary = row.summary ?? {}
   console.log(
     `\n[${c.name}] ${verdict}\n` +
       `  task requires : ${c.task}\n` +
       `  actions       : ${c.did}\n` +
-      `  judge says    : completed=${row.completed}${row.error ? ` error=${row.error}` : ''} cliCalls=${row.cliCalls} firstCallOk=${row.firstCallOk} unexpectedFailures=${row.unexpectedFailures} errorEpisodes=${row.errorEpisodes} recoveredOnNextCall=${row.recoveredOnNextCall} recoveryRateOnNextCall=${summary.recoveryRateOnNextCall ?? null}\n` +
+      `  judge says    : ${seen}\n` +
       `  expected      : completed=${c.completed}${c.metric ? ' + metric assertion' : ''}` +
       (c.note ? `\n  note          : ${c.note}` : ''),
   )
