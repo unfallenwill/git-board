@@ -1,0 +1,37 @@
+{
+  "name": "gitboard",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unfallenwill/git-board.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "gitboard": "dist/index.mjs"
+  },
+  "files": [
+    "dist",
+    "PROTOCOL.md"
+  ],
+  "scripts": {
+    "prepack": "npm run build",
+    "build": "tsdown src/index.ts --format esm --clean",
+    "check": "tsc --noEmit",
+    "test": "npm run build && node --test --test-isolation=none test/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "commander": "14.0.3",
+    "simple-git": "3.36.0",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "25.9.1",
+    "tsdown": "0.22.1",
+    "typescript": "6.0.3"
+  }
+}

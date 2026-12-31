@@ -1,0 +1,309 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync, execFile } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
+
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+
+const bin = resolve('dist/index.mjs')
+const env = {
+  ...process.env,
+  GIT_AUTHOR_NAME: 'test',
+  GIT_COMMITTER_NAME: 'test',
+  GIT_AUTHOR_EMAIL: 'test@local',
+  GIT_COMMITTER_EMAIL: 'test@local',
+}
+function git(cwd, ...args) {
+  return execFileSync('git', args, {
+    cwd,
+    env,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim()
+}
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'board-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  env.HOME = root
+  env.XDG_CONFIG_HOME = root
+  const origin = join(root, 'project.git'),
+    a = join(root, 'alice'),
+    b = join(root, 'bob')
+  git(root, 'init', '--bare', '-b', 'main', origin)
+  git(root, 'clone', origin, a)
+  writeFileSync(join(a, 'app'), 'ready\n')
+  git(a, 'add', 'app')
+  git(a, 'commit', '-m', 'start')
+  git(a, 'push', 'origin', 'main')
+  git(root, 'clone', origin, b)
+  return { a, b, origin }
+}
+function call(cwd, action, data = {}, ok = true) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'bash',
+      [
+        '-o',
+        'pipefail',
+        '-c',
+        '"$@" | cat',
+        '_',
+        process.execPath,
+        bin,
+        action,
+        JSON.stringify(data),
+      ],
+      { cwd, env: { ...env, BOARD_AGENT: cwd.split('/').at(-1) } },
+      (err, out, stderr) => {
+        try {
+          const result = JSON.parse(out)
+          if (ok !== null) assert.equal(result.ok, ok, out)
+          assert.equal(!err, result.ok)
+          resolve(result)
+        } catch (e) {
+          reject(
+            new Error(String(err) + String(err?.signal) + out + stderr, {
+              cause: e,
+            }),
+          )
+        }
+      },
+    )
+  })
+}
+
+test('concurrent claims, transfer, release, completion and reconstruction', async (t) => {
+  const { a, b, origin } = fixture(t)
+  const scope = 'app'
+  const results = await Promise.all(
+    [a, b].map((c) => call(c, 'claim', { scope, text: 'edit' }, null)),
+  )
+  assert.equal(results.filter((r) => r.ok).length, 1, JSON.stringify(results))
+  const [winner, other] = results[0].ok ? [a, b] : [b, a]
+  const { id, agent } = results.find((r) => r.ok).event
+  const conflict = results.find((r) => !r.ok)
+  assert.equal(conflict.code, 'CONFLICT')
+  assert.deepEqual(conflict.current, { scope, id, owner: agent })
+  assert.equal(
+    (await call(other, 'handoff', { claim: id, text: 'release' }, false)).code,
+    'STALE_CLAIM',
+  )
+  const to = other.split('/').at(-1)
+  const transfer = await call(winner, 'handoff', {
+    claim: id,
+    to,
+    text: 'take over',
+  })
+  const claim = transfer.event.id
+  assert.equal(
+    (await call(other, 'search', { active: true })).events[0].owner,
+    to,
+  )
+  await call(other, 'handoff', { claim, text: 'done with scope' })
+  const next = await call(winner, 'claim', { scope, text: 'finish' })
+  await call(winner, 'handoff', { claim: id, text: 'old' }, false)
+  writeFileSync(join(winner, 'app'), 'updated\n')
+  git(winner, 'commit', '-am', 'change')
+  const commit = git(winner, 'rev-parse', 'HEAD')
+  const data = {
+    claim: next.event.id,
+    text: 'ready',
+    commit,
+    verification: 'test passed',
+  }
+  assert.equal(
+    (await call(winner, 'complete', data, false)).code,
+    'INVALID_COMMIT',
+  )
+  git(winner, 'push', 'origin', 'main')
+  const done = await call(winner, 'complete', data)
+  assert.match(
+    (await call(other, 'inspect', { id: done.event.id })).patch,
+    /\+updated/,
+  )
+  assert.equal((await call(other, 'read')).events.length, 5)
+  rmSync(join(other, '.git/git-board/index.sqlite'))
+  assert.equal((await call(other, 'read')).events.length, 0)
+  assert.equal((await call(other, 'search', { scope })).events.length, 5)
+  assert.deepEqual((await call(other, 'search', { active: true })).events, [])
+  assert.equal(git(origin, 'ls-tree', 'git-board'), '')
+  assert.equal(git(origin, 'rev-list', '--count', 'git-board'), '5')
+  assert.equal(git(origin, 'rev-parse', 'main'), commit)
+})
+
+test('stdio MCP and CLI share a thread, independent cursors and idempotent writes', async (t) => {
+  const { a, b } = fixture(t)
+  writeFileSync(join(a, 'app'), 'staged')
+  git(a, 'add', 'app')
+  writeFileSync(join(a, 'app'), 'unstaged')
+  const before = git(a, 'diff', '--cached')
+  const client = new StdioClientTransport({
+    command: 'bash',
+    args: ['-c', 'cat | "$@" | cat', '_', process.execPath, bin, 'mcp'],
+    cwd: b,
+    env: { ...env, BOARD_AGENT: 'bob' },
+  })
+  await client.start()
+  t.after(() => client.close())
+  let idCounter = 0
+  async function mcp(name, args = {}) {
+    const id = ++idCounter
+    const response = new Promise((resolve, reject) => {
+      client.onerror = reject
+      client.onclose = () => reject(Error('Server closed'))
+      client.onmessage = (message) => message.id === id && resolve(message)
+    })
+    await client.send({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: {
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+        name: 'board_' + name,
+        arguments: args,
+      },
+    })
+    const { result } = await response
+    assert.ok(!result.isError, JSON.stringify(result))
+    return JSON.parse(result.content[0].text)
+  }
+  const data = { kind: 'question', text: '要改吗？', requestId: randomUUID() }
+  const first = await call(a, 'publish', data)
+  assert.equal((await call(a, 'publish', data)).duplicate, true)
+  assert.equal(
+    (await call(a, 'publish', { ...data, text: 'other' }, false)).code,
+    'ID_REUSED',
+  )
+  const id = first.event.id
+  assert.equal((await mcp('read', { peek: true })).events[0].id, id)
+  const reply = await mcp('publish', {
+    kind: 'reply',
+    replyTo: id,
+    text: '可以',
+  })
+  assert.equal((await mcp('read', { limit: 1 })).more, true)
+  assert.equal((await mcp('read')).events[0].id, reply.event.id)
+  assert.equal((await call(a, 'read')).events.length, 2)
+  assert.equal((await call(a, 'inspect', { id })).related[0].id, reply.event.id)
+  assert.equal((await mcp('search', { query: '可以' })).events.length, 1)
+  assert.equal(git(a, 'branch', '--show-current'), 'main')
+  assert.equal(git(a, 'diff', '--cached'), before)
+  assert.equal(readFileSync(join(a, 'app'), 'utf8'), 'unstaged')
+})
+
+test('modern stdio accepts self-contained requests and rejects missing metadata', async (t) => {
+  const { a, b } = fixture(t)
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  }
+  const requests = [
+    [
+      'tools/call',
+      { name: 'board_publish', arguments: { kind: 'finding', text: 'modern' } },
+    ],
+    ['server/discover', {}],
+    ['tools/list', {}],
+    ['tools/call', { name: 'board_read', _meta: {} }],
+    [
+      'server/discover',
+      {
+        _meta: {
+          ...meta,
+          'io.modelcontextprotocol/protocolVersion': 'unknown',
+        },
+      },
+    ],
+    ['tools/call', { name: 'board_read' }],
+    [
+      'tools/call',
+      {
+        name: 'board_publish',
+        arguments: { kind: 'reply', text: 'missing parent' },
+      },
+    ],
+  ].map(([method, params], id) =>
+    JSON.stringify({
+      jsonrpc: '2.0',
+      method,
+      id,
+      params: { _meta: meta, ...params },
+    }),
+  )
+  const file = join(a, 'requests')
+  writeFileSync(file, requests.join('\n') + '\n')
+  const out = execFileSync(
+    'bash',
+    ['-c', '"$1" "$2" mcp < requests | cat', '_', process.execPath, bin],
+    {
+      cwd: a,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...env, BOARD_AGENT: 'alice' },
+      encoding: 'utf8',
+    },
+  )
+  const replies = out
+    .trim()
+    .split('\n')
+    .map((s) => JSON.parse(s))
+    .sort((a, b) => a.id - b.id)
+  assert.equal(replies[0].result.structuredContent.ok, true)
+  assert.deepEqual(replies[1].result.supportedVersions, ['2026-07-28'])
+  assert.equal(replies[2].result.tools.length, 7)
+  assert.equal(replies[3].error.code, -32602)
+  assert.equal(replies[4].error.code, -32022)
+  assert.equal(replies[5].result.resultType, 'complete')
+  assert.equal(replies[5].result.structuredContent.events.length, 1)
+  assert.equal(replies[6].result.isError, true)
+  await Promise.all(
+    [a, b].map((c) => call(c, 'publish', { kind: 'proposal', text: c })),
+  )
+  const page = await call(b, 'read')
+  assert.equal(page.events.length, 3)
+  assert.equal(new Set(page.events.map((e) => e.id)).size, 3)
+})
+
+test('a rewritten history fails closed, preserving local consumption state', async (t) => {
+  const { a, b, origin } = fixture(t)
+  await call(a, 'publish', { kind: 'proposal', text: 'original' })
+  await call(b, 'read')
+  const cursor = join(b, '.git/git-board/bob.cursor')
+  const before = readFileSync(cursor, 'utf8')
+  git(
+    origin,
+    'update-ref',
+    'refs/heads/git-board',
+    git(origin, 'rev-parse', 'main'),
+  )
+  const failure = await call(
+    b,
+    'publish',
+    { kind: 'decision', text: 'must fail' },
+    false,
+  )
+  assert.equal(failure.code, 'HISTORY_CHANGED')
+  assert.equal(readFileSync(cursor, 'utf8'), before)
+  assert.equal(
+    git(origin, 'rev-parse', 'git-board'),
+    git(origin, 'rev-parse', 'main'),
+  )
+})
+
+test('a rejected push never creates a local claim', async (t) => {
+  const { a, origin } = fixture(t)
+  const hook = join(origin, 'hooks/pre-receive')
+  writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  const data = { scope: 'src', text: 'claim' }
+  const rejected = await call(a, 'claim', data, false)
+  assert.equal(rejected.code, 'GIT_ERROR')
+  assert.deepEqual((await call(a, 'search', { active: true })).events, [])
+  rmSync(hook)
+  await call(a, 'claim', data)
+  assert.equal(git(origin, 'rev-list', '--count', 'git-board'), '1')
+})

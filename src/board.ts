@@ -1,0 +1,119 @@
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { GitHistory } from './git.ts'
+import { LocalIndex } from './local-index.ts'
+import {
+  BoardError,
+  parseEvent,
+  write,
+  type Action,
+  type Event,
+} from './protocol.ts'
+
+const maxPatch = 64000
+export class Board {
+  private constructor(
+    private history: GitHistory,
+    private index: LocalIndex,
+    private agent: string,
+  ) {}
+  static async open() {
+    const history = new GitHistory()
+    const { dir, agent } = await history.context()
+    return new Board(
+      history,
+      LocalIndex.open(join(dir, 'git-board'), agent),
+      agent,
+    )
+  }
+  close() {
+    this.index.close()
+  }
+
+  private async sync() {
+    const last = this.index.lastHash()
+    const tip = await this.history.tip()
+    if (!tip) {
+      if (last)
+        throw new BoardError('HISTORY_CHANGED', 'Board branch was deleted')
+      return ''
+    }
+    for await (const { hash, message } of this.history.changes(last, tip)) {
+      this.index.append(hash, parseEvent(message))
+    }
+    return tip
+  }
+
+  private async inspect(input: unknown) {
+    const result = this.index.inspect(input)
+    if (!('commit' in result.event.data)) return result
+    try {
+      const patch = await this.history.patch(result.event.data.commit)
+      return {
+        ...result,
+        patch: patch.slice(0, maxPatch),
+        truncated: patch.length > maxPatch,
+      }
+    } catch {
+      return { ...result, patchUnavailable: true }
+    }
+  }
+
+  private async execute(action: Action, input: unknown) {
+    let tip = await this.sync()
+    if (action === 'read') return this.index.read(input)
+    if (action === 'search') return this.index.search(input)
+    if (action === 'inspect') return this.inspect(input)
+    const data = write[action].parse(input)
+    const id = data.requestId ?? randomUUID()
+    const event: Event = {
+      v: 1,
+      id,
+      agent: this.agent,
+      time: new Date().toISOString(),
+      action,
+      data,
+    }
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const prior = this.index.event(id)
+      if (prior) {
+        if (
+          prior.action !== action ||
+          prior.agent !== this.agent ||
+          !isDeepStrictEqual(prior.data, data)
+        )
+          throw new BoardError(
+            'ID_REUSED',
+            'Request ID belongs to a different operation',
+          )
+        return { event: prior, duplicate: true }
+      }
+      this.index.validate(event)
+      if ('commit' in data) await this.history.ensureCode(data.commit)
+      const hash = await this.history.commit(tip, event)
+      try {
+        await this.history.push(hash)
+      } catch (error) {
+        const previous = tip
+        tip = await this.sync()
+        if (previous === tip) throw error
+        continue
+      }
+      this.index.append(hash, event)
+      return { event: { ...event, hash } }
+    }
+    throw new BoardError(
+      'BUSY',
+      'Concurrent writes, retry with the same requestId',
+      { requestId: id },
+    )
+  }
+
+  async run(action: Action, input: unknown) {
+    const result = await this.index.transaction(() =>
+      this.execute(action, input),
+    )
+    return { ok: true, ...result }
+  }
+}
