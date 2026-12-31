@@ -274,16 +274,23 @@ node scripts/ergonomics.mjs "$base/dist/index.mjs"        # add --json for machi
 node scripts/ergonomics.mjs dist/index.mjs
 ```
 
-The script runs the **same six scenarios and the same recovery policy** against both builds in temporary clones with a local bare `origin`. It never branches on version-specific strings and never relaxes assertions for older builds:
+The script runs the **same six scenarios and the same fixed policy/recovery logic** against each build in its own temporary bare `origin` with three clones (`alice`, `bob`, `carol`) per scenario. It never branches on version-specific strings and never relaxes assertions for older builds. Policy and scoring are strictly separated:
 
-1. Cold-start question -> `--help` schema lookup -> reply (`replyTo` is attached based on generic `required` wording in the schema description, then repaired from errors if missing).
-2. Two agents compete for a scope and handle `CONFLICT` (Bob coordinates by replying to `current.id`).
-3. Handoff from Alice to Bob, then Bob completes with common model mistakes (`id` instead of `claim`, uppercase commit SHA), recovering within two attempts.
-4. Recovery from invalid arguments (`kind:"reply"` missing `replyTo`) and a stale claim ID after handoff.
-5. Search history (`limit: "2"`) and active claims (`active: "true"`) to identify the current scope owner and current claim ID, and verify that `query: "claim"` matches content fields rather than `action: "claim"` metadata.
-6. First push rejected by an offline/unreachable remote, then reconnect and retry with the same `requestId` to verify `duplicate: true` and exactly one stored event.
+- **Policy** drives the build only through its CLI (arguments, `--help` JSON Schema descriptions, and error fields `code`/`errors`/`current`/`hint`). It never reads origin commits to construct arguments.
+- **Verdict** does not trust `result.ok` or echoed `result.event` bodies. It reads `refs/heads/git-board` and `refs/heads/main` directly from the bare `origin` repository, replays claim/handoff/complete ownership itself, and reconciles that origin delta with what the policy was told succeeded (every reported `ok:true` write must exist on origin with the same ID/author/action, and nothing else may appear on origin).
 
-Reported metrics: scenario completion rate, first-call success rate (first CLI call in each scenario), mean tool calls per scenario (both overall and for completed scenarios), per-call success rate, recovery rate per scenario with errors, recovery rate on the very next call after an error, and mean response bytes (plus a rough bytes/4 token estimate). `--help` schema lookups are reported separately and included in `totalCallsIncludingLookups`. These figures measure a fixed scripted policy, not a live model.
+Scenarios:
+
+1. Cold-start question -> `read` with `peek:true` and string `limit:"2"` -> non-peek `read` (cursor must advance, peek must not, incremental read must return only new events and not repeat consumed ones) -> schema-guided `reply` -> `inspect` thread check.
+2. Two agents compete for a scope: Bob's `claim` must return `CONFLICT` naming Alice and her claim ID; Bob coordinates by replying to that claim and `inspect` must show the reply in Alice's claim thread. Alice must still own the scope on origin and Bob's conflicting claim must not exist.
+3. Handoff from Alice to Bob, then negative probes on that active claim (each must be rejected and must not land on origin): completing with an **unpushed local commit** must fail (`INVALID_COMMIT`), completing Bob's claim as Alice (`STALE_CLAIM`), and `handoff` to self as Bob (`INVALID`). Then Bob completes with the common mistakes (`id` instead of `claim`, uppercase commit SHA), repaired from `INVALID` errors, and the final origin state must show scope `feature-y` completed exactly once, by Bob, referencing the pushed commit on `origin/main`.
+4. Recovery from invalid arguments (`kind:"reply"` missing `replyTo`) and a stale claim ID after handoff (`STALE_CLAIM` with `current`), verified on origin (single reply to the right parent; only one extra handoff landing on the current claim ID; scope owned by `alice`).
+5. Ownership lookup across a 2-hop handoff chain (`alice -> carol -> bob`): non-owner handoff probe rejected on a separate scope; `inspect` from the original claim and the later finding must resolve the full chain and current owner; `search` with `limit: "1"` must respect page size and report `more: true`; `active: "true"` must return only the current claim; `query: "claim"` must match content fields rather than `action: "claim"` metadata (compared against the exact origin event set).
+6. First push rejected by an unreachable remote (`GIT_ERROR`, origin unchanged), reconnect and retry with the same `requestId`, verify `duplicate: true` and exactly one event on origin (visible from `bob`'s clone via `search`).
+
+Reported metrics: scenario completion rate (`completed`, checking both `policyChecks` and `originChecks`, with `failedPolicyChecks`/`failedOriginChecks` lists when failing), first-call success rate, mean tool calls per scenario (overall and per completed scenario), per-call success rate, `unexpectedFailuresTotal` (failed business calls other than deliberate rejection probes), `probedRejectionsTotal` and `probedFailedToRejectTotal` (probes meant to be rejected that wrongly succeeded — kept visible even if an early assertion throws), recovery rates over non-probe error episodes, and mean response bytes (plus a rough bytes/4 token estimate). `--help` schema lookups are reported separately in `schemaLookups` and included in `totalCallsIncludingLookups`.
+
+These figures measure a fixed scripted policy and proxy scenarios, **not** a live model's natural-language reasoning, and do not cover MCP transport or multi-process write races (those are covered by `test/board.test.mjs`). Passing 6/6 means the six tasks and invariants succeeded on origin, not that every conceivable regression is impossible.
 
 #### 3. Real-model comparison (`scripts/model-eval.mjs`)
 

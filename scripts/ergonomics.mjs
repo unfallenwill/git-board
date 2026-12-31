@@ -1,49 +1,179 @@
 #!/usr/bin/env node
 // Deterministic ergonomics proxy for comparing two gitboard builds.
 //
-// Fairness contract: every decision below is made by the SAME code for both
-// builds. The proxy never checks version-specific strings and never relaxes
-// assertions for older builds.
+// Fairness contract: every policy decision below is made by the SAME code for
+// both builds. The policy never checks version-specific strings and never
+// relaxes assertions for older builds.
 //
-//   - Arguments are built from the build's own `--help` JSON Schema plus task
-//     intent. A non-required field is only auto-filled from context when its
-//     generic description says it is required (matching /required/i).
-//   - On failure, ONE shared `repairOnce` routine tries to fix arguments using
-//     structured `errors` when present, or by parsing Zod JSON out of `message`,
-//     plus generic domain knowledge (replies need a target ID, claim refs use
-//     `claim`, code SHAs are hex, booleans are true/false).
+// Two strictly separated halves:
+//   - Policy: drives the build ONLY through its CLI (arguments + `--help` JSON
+//     Schema + structured error fields `errors` / `code` / `current` / `hint`).
+//     It never reads origin board commits to construct CLI arguments.
+//   - Verdict: never trusts `result.ok` or echoed `result.event` payloads. It
+//     reads `refs/heads/git-board` and `refs/heads/main` directly from the bare
+//     `origin` repository, replays claim/handoff/complete ownership itself, and
+//     checks each scenario's ground-truth requirements alongside the policy's
+//     behavioral probes (cursor/peek, multi-hop inspect, pagination, etc.).
 //
-// Usage: node scripts/ergonomics.mjs [path/to/dist/index.mjs] [--json]
-import assert from 'node:assert/strict'
+// Usage:
+//   node scripts/ergonomics.mjs [path/to/dist/index.mjs] [--json] [--scenarios=1,2,3,4,5,6]
 import { randomUUID } from 'node:crypto'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-const bin = resolve(process.argv[2] ?? 'dist/index.mjs')
-const asJson = process.argv.includes('--json')
+const argv = process.argv.slice(2)
+const positional = argv.filter((a) => !a.startsWith('--'))
+const bin = resolve(positional[0] ?? 'dist/index.mjs')
+const asJson = argv.includes('--json')
+const scenarioFlag = argv.find((a) => a.startsWith('--scenarios='))
+const selectedIds = scenarioFlag
+  ? scenarioFlag
+      .slice('--scenarios='.length)
+      .split(',')
+      .map((n) => Number(n.trim()))
+      .filter((n) => n >= 1 && n <= 6)
+  : [1, 2, 3, 4, 5, 6]
+if (!selectedIds.length) {
+  console.error('Expected at least one scenario id in 1..6')
+  process.exit(2)
+}
+
 const root = mkdtempSync(join(tmpdir(), 'board-eval-'))
-const origin = join(root, 'origin.git')
+const gitEnv = {
+  ...process.env,
+  LC_ALL: 'C',
+  GIT_AUTHOR_NAME: 'test',
+  GIT_COMMITTER_NAME: 'test',
+  GIT_AUTHOR_EMAIL: 'test@local',
+  GIT_COMMITTER_EMAIL: 'test@local',
+}
+for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'BOARD_REPO'])
+  delete gitEnv[key]
 
 const git = (cwd, ...args) =>
   execFileSync('git', args, {
     cwd,
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'test',
-      GIT_COMMITTER_NAME: 'test',
-      GIT_AUTHOR_EMAIL: 'test@local',
-      GIT_COMMITTER_EMAIL: 'test@local',
-    },
+    env: gitEnv,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim()
+
+// ---------------------------------------------------------------------------
+// Independent ground truth from the bare origin repository (never the CLI).
+// ---------------------------------------------------------------------------
+
+function originBoard(originPath) {
+  const verify = spawnSync(
+    'git',
+    ['--git-dir', originPath, 'rev-parse', '--verify', '--quiet', 'refs/heads/git-board'],
+    { env: gitEnv, encoding: 'utf8' },
+  )
+  if (verify.status !== 0) return { hashes: [], events: [] }
+  const raw = execFileSync(
+    'git',
+    ['--git-dir', originPath, 'log', '--reverse', '--format=%H%x00%B%x00', 'refs/heads/git-board'],
+    { env: gitEnv, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+  )
+  const fields = raw.split('\0')
+  const hashes = []
+  const events = []
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const hash = fields[i].trim()
+    const body = fields[i + 1].trim()
+    if (!hash) continue
+    hashes.push(hash)
+    try {
+      events.push({ ...JSON.parse(body), hash })
+    } catch {
+      events.push({ hash, malformed: true, body })
+    }
+  }
+  return { hashes, events }
+}
+
+// Replay origin events with protocol transition rules to derive effective scope,
+// active claims, and any protocol violations the remote accepted.
+function replayOrigin(events) {
+  const byId = new Map()
+  const scopeOf = new Map()
+  const active = new Map()
+  const anomalies = []
+  for (const e of events) {
+    if (e.malformed || e.v !== 1 || typeof e.id !== 'string' || !e.data || typeof e.data !== 'object') {
+      anomalies.push(`malformed-event:${e.hash}`)
+      continue
+    }
+    if (byId.has(e.id)) anomalies.push(`duplicate-event-id:${e.id}`)
+    byId.set(e.id, e)
+    const d = e.data
+    if (e.action === 'claim') {
+      if (active.has(d.scope)) anomalies.push(`claim-accepted-on-active-scope:${e.id}`)
+      scopeOf.set(e.id, d.scope)
+      active.set(d.scope, { scope: d.scope, owner: e.agent, id: e.id })
+    } else if (e.action === 'handoff' || e.action === 'complete') {
+      const prev = byId.get(d.claim)
+      const scope = prev ? scopeOf.get(prev.id) : undefined
+      scopeOf.set(e.id, scope ?? null)
+      if (!prev || scope == null) {
+        anomalies.push(`dangling-claim-ref:${e.id}`)
+        continue
+      }
+      const cur = active.get(scope)
+      if (!cur || cur.id !== d.claim || cur.owner !== e.agent) {
+        anomalies.push(`non-current-or-non-owner-transition:${e.id}`)
+      }
+      if (e.action === 'complete') {
+        active.delete(scope)
+      } else if (d.to) {
+        if (d.to === e.agent) anomalies.push(`self-handoff-accepted:${e.id}`)
+        active.set(scope, { scope, owner: d.to, id: e.id })
+      } else {
+        active.delete(scope)
+      }
+    } else if (e.action === 'publish') {
+      const parent = d.replyTo ? byId.get(d.replyTo) : null
+      if (d.kind === 'reply' && !parent) anomalies.push(`reply-to-unknown-parent:${e.id}`)
+      scopeOf.set(e.id, d.scope ?? (parent ? (scopeOf.get(parent.id) ?? null) : null))
+    } else {
+      anomalies.push(`unknown-action:${String(e.action)}`)
+    }
+  }
+  return { byId, scopeOf, active, anomalies }
+}
+
+function originHasCode(originPath, sha) {
+  if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/i.test(sha)) return false
+  const r = spawnSync('git', ['--git-dir', originPath, 'merge-base', '--is-ancestor', sha, 'refs/heads/main'], {
+    env: gitEnv,
+  })
+  return r.status === 0
+}
+
+function originHasAnyBranchContaining(originPath, sha) {
+  if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/i.test(sha)) return false
+  const cat = spawnSync('git', ['--git-dir', originPath, 'cat-file', '-t', sha], { env: gitEnv, encoding: 'utf8' })
+  if (cat.status !== 0) return false
+  const r = spawnSync('git', ['--git-dir', originPath, 'for-each-ref', `--contains=${sha}`, '--format=%(refname)', 'refs/heads/'], {
+    env: gitEnv,
+    encoding: 'utf8',
+  })
+  return r.status === 0 && r.stdout.trim().length > 0
+}
+
+const contentMatches = (text, scope, verification, query) =>
+  [text, scope, verification].some((v) => typeof v === 'string' && v.toLowerCase().includes(query.toLowerCase()))
+
+// ---------------------------------------------------------------------------
+// Shared schema-driven policy helpers (identical policy for every build).
+// ---------------------------------------------------------------------------
 
 const stats = {
   calls: 0,
   okCalls: 0,
   failures: 0,
+  unexpectedFailures: 0,
   schemaLookups: 0,
   bytes: 0,
   scenarios: 0,
@@ -51,6 +181,8 @@ const stats = {
   firstCallOk: 0,
   errorEpisodes: 0,
   nextCallRecovered: 0,
+  probedRejections: 0,
+  probedFailedToReject: 0,
   errorScenarios: 0,
   recoveredScenarios: 0,
 }
@@ -59,8 +191,11 @@ const schemaCache = new Map()
 function loadSchema(action) {
   if (schemaCache.has(action)) return schemaCache.get(action)
   const help = execFileSync(process.execPath, [bin, action, '--help'], {
+    cwd: root,
+    env: gitEnv,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 30000,
   })
   const start = help.indexOf('{\n')
   const schema = start >= 0 ? JSON.parse(help.slice(start)) : { properties: {} }
@@ -69,10 +204,6 @@ function loadSchema(action) {
   return schema
 }
 
-// Generic schema-driven argument builder: taskIntent holds the values the
-// caller knows semantically. Only keys present in the schema's properties are
-// kept; optional context fields (like replyTo on a reply) are attached only if
-// the schema marks them required or describes them as required.
 function argsFromSchema(action, taskIntent, optionalContext = {}) {
   const schema = loadSchema(action)
   const props = schema.properties ?? {}
@@ -89,7 +220,6 @@ function argsFromSchema(action, taskIntent, optionalContext = {}) {
   return out
 }
 
-// One shared recovery policy applied to whichever error object came back.
 function extractFieldProblems(result) {
   const missing = new Set()
   const unknown = new Set()
@@ -100,9 +230,9 @@ function extractFieldProblems(result) {
     if (kind === 'unknown') unknown.add(field)
     else if (kind === 'type') wrongType.add(field)
     else missing.add(field)
-    const m = /instead of \w+|Use (\w+) for/i.exec(String(expected))
+    const m = /Use (\w+) for|Use (\w+) instead/i.exec(String(expected))
     if (m) {
-      const target = /Use (\w+) for/.exec(expected)?.[1] ?? /\bclaim\b/.exec(String(expected))?.[0]
+      const target = m[1] || m[2]
       if (target) rename[field] = target
     }
   }
@@ -112,16 +242,15 @@ function extractFieldProblems(result) {
       const kind = /unknown field|unrecognized|remove this field/i.test(text)
         ? 'unknown'
         : /received (undefined|string)|expected/i.test(String(e.issue)) &&
-            !/use \w+ instead/i.test(String(e.expected))
+            !/use \w+ (for|instead)/i.test(String(e.expected))
           ? /expected .+, received/i.test(String(e.issue))
             ? 'type'
             : 'missing'
           : 'missing'
-      add(e.field, kind, `${e.issue} ${e.expected}`)
+      add(e.field, kind, text)
       if (e.field === 'id' && !missing.has('claim')) rename[e.field] = 'claim'
     }
   } else {
-    // Fall back to parsing whatever text/Zod JSON the build returned.
     const raw = String(result.message ?? '')
     try {
       const parsed = JSON.parse(raw)
@@ -136,10 +265,10 @@ function extractFieldProblems(result) {
         }
       }
     } catch {
-      // Not JSON; scan for field names mentioned in the message text.
+      // Not JSON; scan Zod text formatting below.
     }
     for (const m of raw.matchAll(/"keys"\s*:\s*\[\s*"([^"]+)"/g)) add(m[1], 'unknown')
-    for (const m of raw.matchAll(/Unrecognized key:\s*\\?"([^"\\]+)\\?"/g)) add(m[1], 'unknown')
+    for (const m of raw.matchAll(/Unrecognized key\(s\)?.*?'([^']+)'/g)) add(m[1], 'unknown')
     for (const m of raw.matchAll(/"path"\s*:\s*\[\s*"([^"]+)"/g)) {
       if (!unknown.has(m[1])) add(m[1], 'type')
     }
@@ -149,15 +278,16 @@ function extractFieldProblems(result) {
 
 function repairOnce(action, args, result, ctx) {
   const next = structuredClone(args)
-  if (result.code === 'CONFLICT' || result.code === 'INVALID_COMMIT') {
-    if (result.code === 'INVALID_COMMIT' && ctx.pushedCommit) {
+  if (result.code === 'CONFLICT') return null
+  if (result.code === 'INVALID_COMMIT') {
+    if (ctx.allowCommitRepair && ctx.pushedCommit) {
       next.commit = ctx.pushedCommit
       return next
     }
     return null
   }
   if (result.code === 'STALE_CLAIM') {
-    if (result.current?.id && result.current.owner === ctx.self) {
+    if (result.current?.id) {
       next.claim = result.current.id
       return next
     }
@@ -174,7 +304,9 @@ function repairOnce(action, args, result, ctx) {
       rename[key] ??
       (key === 'id' && action !== 'inspect' && (ctx.claimUuid || ctx.claimField)
         ? 'claim'
-        : key === 'eventId' ? 'id' : undefined)
+        : key === 'eventId'
+          ? 'id'
+          : undefined)
     if (target && target !== key) {
       next[target] = next[key]
       delete next[key]
@@ -200,14 +332,13 @@ function repairOnce(action, args, result, ctx) {
   }
   for (const k of ['peek', 'active'])
     if (typeof next[k] === 'string') {
-      next[k] = next[k].toLowerCase() === 'true'
+      next[k] = next[k].toLowerCase() === 'true' || next[k] === '1'
       changed = true
     }
   if (typeof next.commit === 'string' && /[A-F]/.test(next.commit)) {
     next.commit = next.commit.toLowerCase()
     changed = true
   }
-  // Structured hint fallback: scan `hint` or `message` for claim="<uuid>".
   const hintText = `${result.hint ?? ''} ${typeof result.message === 'string' && result.code !== 'INVALID' ? result.message : ''}`
   const m = /claim="([0-9a-f-]{36})"/i.exec(hintText)
   if (m && m[1] !== next.claim && result.code === 'STALE_CLAIM') {
@@ -217,282 +348,542 @@ function repairOnce(action, args, result, ctx) {
   return changed ? next : null
 }
 
-function runScenario(name, fn) {
+function withRepair(call, agent, action, initialArgs, ctx, { maxRetries = 2, expectError = false } = {}) {
+  let args = initialArgs
+  let result = call(agent, action, args, { expectError })
+  for (let i = 0; i < maxRetries && !result.ok; i++) {
+    const repaired = repairOnce(action, args, result, ctx)
+    if (!repaired) break
+    args = repaired
+    result = call(agent, action, args, { expectError })
+  }
+  return { args, result }
+}
+
+const threadIds = (r) => [r?.event?.id, ...(r?.related ?? []).map((e) => e.id)].filter(Boolean)
+
+// ---------------------------------------------------------------------------
+// Scenario runner: runs policy (which records behavioral checks and may probe
+// expected errors) and then independent origin ground-truth checks.
+// ---------------------------------------------------------------------------
+
+function runScenario(id, name, fn) {
+  // Each scenario gets its own bare origin and three clones so cursors,
+  // claims, and code branches cannot leak between scenarios.
+  const sRoot = join(root, `scenario-${id}`)
+  mkdirSync(sRoot, { recursive: true })
+  const origin = join(sRoot, 'origin.git')
+  git(sRoot, 'init', '--bare', '-b', 'main', origin)
+  for (const agent of ['alice', 'bob', 'carol']) {
+    git(sRoot, 'clone', origin, agent)
+    git(join(sRoot, agent), 'config', 'user.name', 'test')
+    git(join(sRoot, agent), 'config', 'user.email', 'test@local')
+  }
+  const aDir = join(sRoot, 'alice')
+  writeFileSync(join(aDir, 'app.txt'), 'initial\n')
+  git(aDir, 'add', 'app.txt')
+  git(aDir, 'commit', '-m', 'initial')
+  git(aDir, 'push', 'origin', 'main')
+  git(join(sRoot, 'bob'), 'pull', '--ff-only', 'origin', 'main')
+  git(join(sRoot, 'carol'), 'pull', '--ff-only', 'origin', 'main')
+
   const s = {
+    id,
     name,
     calls: 0,
     ok: 0,
     firstCallOk: false,
     completed: false,
-    recoveredEpisodes: 0,
-    episodes: 0,
+    policyChecks: {},
+    originChecks: {},
   }
-  let hadFailure = false
-  let previousCallFailed = false
-  const call = (agent, action, args) => {
-    const cwd = join(root, agent)
+  const before = originBoard(origin)
+  const evidence = {}
+  const okWrites = []
+  let hadUnexpectedFailure = false
+  let previousUnexpectedFailed = false
+
+  const call = (agent, action, args, { expectError = false } = {}) => {
+    const cwd = join(sRoot, agent)
     const proc = spawnSync(
-      'bash',
-      ['-o', 'pipefail', '-c', '"$@" | cat', '_', process.execPath, bin, action, JSON.stringify(args)],
+      process.execPath,
+      [bin, action, JSON.stringify(args)],
       {
         cwd,
-        env: { ...process.env, BOARD_AGENT: agent },
+        env: { ...gitEnv, BOARD_AGENT: agent },
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60000,
       },
     )
-    assert.ok(proc.stdout, proc.stderr)
-    const result = JSON.parse(proc.stdout)
-    assert.equal(proc.status, result.ok ? 0 : 1)
-    if (s.calls === 0) s.firstCallOk = result.ok
+    let result
+    try {
+      result = JSON.parse(proc.stdout)
+    } catch {
+      result = { ok: false, code: 'NON_JSON_OUTPUT', message: String(proc.stderr || proc.stdout || proc.error || '').slice(0, 300) }
+    }
+    const ok = proc.status === 0 && result.ok === true
+    if (s.calls === 0) s.firstCallOk = ok
     s.calls++
     stats.calls++
-    stats.bytes += Buffer.byteLength(proc.stdout)
-    if (result.ok) {
+    stats.bytes += Buffer.byteLength(proc.stdout || '')
+    if (ok) {
       s.ok++
       stats.okCalls++
-      if (previousCallFailed) {
-        s.recoveredEpisodes++
+      if (previousUnexpectedFailed) {
         stats.nextCallRecovered++
+        previousUnexpectedFailed = false
       }
-      previousCallFailed = false
+      if (expectError) s.probedFailedToReject = (s.probedFailedToReject ?? 0) + 1
     } else {
-      hadFailure = true
-      s.episodes++
-      stats.errorEpisodes++
-      stats.failures++
-      previousCallFailed = true
+      if (expectError) {
+        s.probedRejections = (s.probedRejections ?? 0) + 1
+      } else {
+        hadUnexpectedFailure = true
+        stats.failures++
+        stats.errorEpisodes++
+        stats.unexpectedFailures++
+        previousUnexpectedFailed = true
+      }
+    }
+    if (['claim', 'publish', 'handoff', 'complete'].includes(action)) {
+      if (!expectError && result.ok === true) okWrites.push({ agent, action, args, event: result.event })
     }
     return result
   }
-  const ctxFor = (self, extra = {}) => ({ self, ...extra })
+
+  const pcheck = (label, cond) => {
+    s.policyChecks[label] = Boolean(cond)
+  }
+
   try {
-    fn(call, ctxFor)
-    s.completed = true
-    stats.completed++
+    fn(call, pcheck, evidence, sRoot)
   } catch (error) {
     s.error = String(error.message ?? error)
-    if (!asJson) console.error(`  scenario "${name}" failed assertion: ${s.error}`)
+    pcheck('policyCompletedWithoutException', false)
   }
-  if (hadFailure) {
+
+  const after = originBoard(origin)
+  const replay = replayOrigin(after.events)
+  const prefixIntact = before.hashes.every((h, i) => after.hashes[i] === h)
+  const delta = after.events.slice(before.hashes.length)
+  evidence.origin = origin
+  evidence.before = before
+  evidence.after = after
+  evidence.replay = replay
+  evidence.delta = delta
+
+  const gcheck = (label, cond) => {
+    s.originChecks[label] = Boolean(cond)
+  }
+  gcheck('originHistoryAppendOnly', prefixIntact)
+  gcheck('noProtocolInvalidTransitionsOnOrigin', replay.anomalies.length === 0)
+  gcheck('originEventsWellFormed', after.events.every((e) => !e.malformed))
+
+  // Cross-check CLI self-reports against origin ground truth:
+  // (a) every write the CLI reported as ok:true must actually exist on origin
+  //     with the same id, agent, and action (prevents "fake success" or no-op push);
+  // (b) every probe the policy expected to be rejected (asserted ok===false by
+  //     policyChecks) must not have landed on origin either.
+  const writeChecks = []
+  for (const w of okWrites) {
+    const landed = w.event?.id ? evidence.replay.byId.get(w.event.id) : undefined
+    writeChecks.push(Boolean(landed && landed.agent === w.agent && landed.action === w.action))
+  }
+  gcheck('gtEveryReportedWritePersistedOnOrigin', okWrites.length > 0 && writeChecks.every(Boolean))
+  const reportedWriteIds = new Set(okWrites.map((w) => w.event?.id).filter(Boolean))
+  const unexpectedOriginIds = delta.map((e) => e.id).filter((id) => !reportedWriteIds.has(id))
+  const missingOriginIds = [...reportedWriteIds].filter((id) => !evidence.replay.byId.has(id))
+  gcheck('gtOriginWritesExactlyMatchReportedOkWrites', unexpectedOriginIds.length === 0 && missingOriginIds.length === 0)
+  if (unexpectedOriginIds.length || missingOriginIds.length) {
+    s.writeReconciliation = { unexpectedOriginIds, missingOriginIds }
+  }
+  if (replay.anomalies.length) s.originAnomalies = replay.anomalies
+
+  try {
+    fn.groundTruth(evidence, gcheck)
+  } catch (error) {
+    gcheck('groundTruthEvaluationCompleted', false)
+    s.groundTruthError = String(error.message ?? error)
+  }
+
+  s.checks = { ...s.policyChecks, ...s.originChecks }
+  s.completed = Object.values(s.checks).every(Boolean)
+  if (!s.completed) {
+    s.failedPolicyChecks = Object.entries(s.policyChecks).filter(([, v]) => !v).map(([k]) => k)
+    s.failedOriginChecks = Object.entries(s.originChecks).filter(([, v]) => !v).map(([k]) => k)
+    if (s.error) s.failedPolicyChecks.push('policyException:' + s.error)
+    if (s.groundTruthError) s.failedOriginChecks.push('groundTruthException:' + s.groundTruthError)
+  }
+  if (hadUnexpectedFailure) {
     stats.errorScenarios++
     if (s.completed) stats.recoveredScenarios++
   }
   stats.scenarios++
   if (s.firstCallOk) stats.firstCallOk++
+  if (s.completed) stats.completed++
+  stats.probedRejections += s.probedRejections ?? 0
+  stats.probedFailedToReject += s.probedFailedToReject ?? 0
   return s
 }
 
-// Helper: drive one operation with at most maxRetries repair attempts.
-function withRepair(call, agent, action, initialArgs, ctx, { maxRetries = 2, accept = (r) => r.ok } = {}) {
-  let args = initialArgs
-  let result = call(agent, action, args)
-  for (let i = 0; i < maxRetries && !accept(result); i++) {
-    const repaired = repairOnce(action, args, result, ctx)
-    if (!repaired) break
-    args = repaired
-    result = call(agent, action, args)
-  }
-  return { args, result }
+// Shared helpers for ground-truth lookups in origin events.
+function findQuestionOnOrigin(events, text, agent = 'alice') {
+  return events.find((e) => e.action === 'publish' && e.agent === agent && e.data?.kind === 'question' && e.data?.text === text)
+}
+function findClaimOnOrigin(events, scope, agent = 'alice') {
+  return events.find((e) => e.action === 'claim' && e.agent === agent && e.data?.scope === scope)
+}
+
+const builders = {
+  1: () => {
+    const scenario = (call, check, evidence, sRoot) => {
+      const q = call('alice', 'publish', { kind: 'question', text: 'Should we support CSV import?' })
+      check('seedQuestionPublished', q.ok === true && Boolean(q.event?.id))
+      evidence.qId = q.event?.id
+
+      // read with string limit/peek: schema-driven caller passes JSON-ish strings first,
+      // then applies the same generic repair policy for every build.
+      const { result: peekRes } = withRepair(
+        call,
+        'bob',
+        'read',
+        { limit: '2', peek: 'true' },
+        { self: 'bob' },
+      )
+      evidence.peekRes = peekRes
+      check('peekReadOk', peekRes.ok && Array.isArray(peekRes.events))
+      check('peekReadSawQuestion', Boolean(evidence.qId && peekRes.events?.some((e) => e.id === evidence.qId)))
+
+      const { result: readAfterPeek } = withRepair(call, 'bob', 'read', { limit: '2' }, { self: 'bob' })
+      evidence.readAfterPeek = readAfterPeek
+      check('peekDidNotAdvanceCursor', Boolean(evidence.qId && readAfterPeek.ok && readAfterPeek.events?.some((e) => e.id === evidence.qId)))
+
+      // Post a second event after Bob advanced the cursor: incremental read must
+      // return only the new event (no duplicates) and then an empty page.
+      const qScopeNote = call('alice', 'publish', { kind: 'finding', text: 'CSV import notes for follow-up' })
+      check('followUpFindingPublished', qScopeNote.ok === true)
+      evidence.noteId = qScopeNote.event?.id
+      const nextRead = call('bob', 'read', { limit: 5 })
+      const readAgain = call('bob', 'read', { limit: 5 })
+      evidence.nextRead = nextRead
+      check('cursorAdvancedReturnsOnlyNewEvents', nextRead.ok && nextRead.events?.length === 1 && nextRead.events[0].id === evidence.noteId)
+      check('cursorDoesNotRepeatConsumedEvents', readAgain.ok && Array.isArray(readAgain.events) && readAgain.events.length === 0)
+
+      let questionId = peekRes.events?.find((e) => e.id === evidence.qId)?.id ?? readAfterPeek.events?.find((e) => e.id === evidence.qId)?.id
+      if (!questionId) {
+        const found = call('bob', 'search', { query: 'CSV import' })
+        questionId = found.events?.find((e) => e.data?.kind === 'question')?.id
+      }
+      const args = argsFromSchema(
+        'publish',
+        { kind: 'reply', text: 'Yes, add CSV import with tests.' },
+        { replyTo: questionId },
+      )
+      const { result: reply } = withRepair(call, 'bob', 'publish', args, { self: 'bob', replyTo: questionId })
+      check('replyPublishedOk', reply.ok === true)
+      evidence.replyId = reply.event?.id
+
+      const ins = call('bob', 'inspect', { id: reply.event?.id ?? questionId })
+      evidence.ins = ins
+      check('inspectThreadIncludesQuestion', ins.ok && threadIds(ins).includes(questionId))
+    }
+    scenario.groundTruth = (evidence, check) => {
+      const qOrigin = findQuestionOnOrigin(evidence.delta, 'Should we support CSV import?')
+      const noteOrigin = evidence.delta.find((e) => e.action === 'publish' && e.agent === 'alice' && e.data?.kind === 'finding' && e.data?.text === 'CSV import notes for follow-up')
+      const replies = evidence.delta.filter((e) => e.action === 'publish' && e.agent === 'bob' && e.data?.kind === 'reply')
+      const r = replies[0]
+      check('gtQuestionOnOrigin', Boolean(qOrigin))
+      check('gtExactlyOneBobReplyOnOrigin', replies.length === 1)
+      check('gtReplyTargetsQuestionOnOrigin', Boolean(qOrigin && r && r.data?.replyTo === qOrigin.id && r.data?.text === 'Yes, add CSV import with tests.'))
+      check('gtPeekReturnedQuestionAndMatchOrigin', Boolean(qOrigin && evidence.peekRes?.events?.some((e) => e.id === qOrigin.id)) && (evidence.peekRes?.events ?? []).every((e) => evidence.replay.byId.has(e.id)))
+      check('gtIncrementalReadMatchesOriginDelta', Boolean(noteOrigin && evidence.nextRead?.events?.length === 1 && evidence.nextRead.events[0].id === noteOrigin.id))
+      check('gtInspectSeesOriginQuestionAndReply', Boolean(qOrigin && r && evidence.ins?.ok && threadIds(evidence.ins).includes(qOrigin.id) && threadIds(evidence.ins).includes(r.id)))
+      check('gtOnlyExpectedThreeEventsOnOrigin', evidence.delta.length === 3)
+    }
+    return { name: 'cold-start-question-reply', scenario }
+  },
+
+  2: () => {
+    const scenario = (call, check, evidence, sRoot) => {
+      const first = call('alice', 'claim', { scope: 'feature-x', text: 'implement X' })
+      evidence.firstId = first.event?.id
+      const conflict = call('bob', 'claim', { scope: 'feature-x', text: 'implement X too' }, { expectError: true })
+      evidence.conflict = conflict
+      check('conflictReported', conflict.ok === false && conflict.code === 'CONFLICT' && conflict.current?.owner === 'alice' && conflict.current?.id === first.event?.id)
+      const parentId = conflict.current?.id ?? first.event.id
+      const args = argsFromSchema(
+        'publish',
+        { kind: 'reply', text: 'Saw your claim, I can take tests instead.' },
+        { replyTo: parentId },
+      )
+      const { result } = withRepair(call, 'bob', 'publish', args, { self: 'bob', replyTo: parentId })
+      evidence.replyId = result.event?.id
+      const ins = call('bob', 'inspect', { id: parentId })
+      evidence.ins = ins
+      check('inspectCoordinationThreadOk', ins.ok && threadIds(ins).includes(result.event?.id))
+    }
+    scenario.groundTruth = (evidence, check) => {
+      const aliceClaim = findClaimOnOrigin(evidence.after.events, 'feature-x', 'alice')
+      const cur = evidence.replay.active.get('feature-x')
+      const bobClaims = evidence.delta.filter((e) => e.action === 'claim' && e.agent === 'bob' && e.data?.scope === 'feature-x')
+      const bobReplies = evidence.delta.filter((e) => e.action === 'publish' && e.agent === 'bob' && e.data?.kind === 'reply')
+      check('gtAliceStillOwnsFeatureX', Boolean(aliceClaim && cur?.owner === 'alice' && cur.id === aliceClaim.id))
+      check('gtBobConflictingClaimNotPersisted', bobClaims.length === 0)
+      check('gtOneCoordinationReplyToAliceClaim', bobReplies.length === 1 && Boolean(aliceClaim) && bobReplies[0].data.replyTo === aliceClaim.id && bobReplies[0].data.text === 'Saw your claim, I can take tests instead.')
+      check('gtInspectThreadMatchesOrigin', Boolean(aliceClaim && evidence.ins?.ok && threadIds(evidence.ins).includes(aliceClaim.id)))
+    }
+    return { name: 'competing-claims-conflict', scenario }
+  },
+
+  3: () => {
+    const scenario = (call, check, evidence, sRoot) => {
+      const scope = 'feature-y'
+      const c = call('alice', 'claim', { scope, text: 'implement Y' })
+      const h = call('alice', 'handoff', { claim: c.event?.id, to: 'bob', text: 'take over Y' })
+      check('seedHandoffToBobOk', Boolean(c.ok && h.ok && h.event?.id))
+      evidence.handoffId = h.event?.id
+
+      const bDir = join(sRoot, 'bob')
+      writeFileSync(join(bDir, 'feature-y.txt'), 'implemented Y\n')
+      git(bDir, 'add', 'feature-y.txt')
+      git(bDir, 'commit', '-m', 'implement Y')
+      git(bDir, 'push', 'origin', 'main')
+      const sha = git(bDir, 'rev-parse', 'HEAD')
+      evidence.sha = sha
+
+      // Create a local commit in Bob's repo that is never pushed to origin.
+      writeFileSync(join(bDir, 'unpushed-only.txt'), 'not pushed\n')
+      git(bDir, 'add', 'unpushed-only.txt')
+      git(bDir, 'commit', '-m', 'local only commit')
+      const unpushedSha = git(bDir, 'rev-parse', 'HEAD')
+      git(bDir, 'reset', '--hard', sha)
+      evidence.unpushedSha = unpushedSha
+
+      // Three negative probes on the active handoff claim. None may change origin state.
+      const unpushedAttempt = call('bob', 'complete', {
+        claim: h.event.id,
+        commit: unpushedSha,
+        text: 'try to complete with unpushed commit',
+        verification: 'local only',
+      }, { expectError: true })
+      check('unpushedCommitRejected', unpushedAttempt.ok === false && unpushedAttempt.code === 'INVALID_COMMIT')
+
+      const nonOwnerAttempt = call('alice', 'complete', {
+        claim: h.event.id,
+        commit: sha,
+        text: 'non-owner completion attempt',
+        verification: 'alice does not hold this claim',
+      }, { expectError: true })
+      check('nonOwnerCompleteRejected', nonOwnerAttempt.ok === false && nonOwnerAttempt.code === 'STALE_CLAIM')
+
+      const selfHandoff = call('bob', 'handoff', { claim: h.event.id, to: 'bob', text: 'self handoff probe' }, { expectError: true })
+      check('selfHandoffRejected', selfHandoff.ok === false && selfHandoff.code === 'INVALID')
+
+      // Complete with common mistakes (`id` instead of `claim`, uppercase SHA), repaired from INVALID.
+      const badCompleteArgs = { id: h.event.id, commit: sha.toUpperCase(), text: 'Y implemented', verification: 'verified locally and pushed to origin main' }
+      const badComplete = call('bob', 'complete', badCompleteArgs, { expectError: true })
+      check('badCompleteArgsRejected', badComplete.ok === false && badComplete.code === 'INVALID')
+      const repairedComplete = repairOnce('complete', badCompleteArgs, badComplete, { self: 'bob', claimUuid: h.event.id, claimField: true })
+      const result = repairedComplete ? call('bob', 'complete', repairedComplete) : { ok: false }
+      check('completeWithRepairedArgsOk', result.ok === true)
+    }
+    scenario.groundTruth = (evidence, check) => {
+      const chainScope = (id) => evidence.replay.scopeOf.get(id)
+      const onY = evidence.after.events.filter((e) => chainScope(e.id) === 'feature-y')
+      const completesOnY = onY.filter((e) => e.action === 'complete')
+      check('gtPushedCommitOnOriginMain', originHasCode(evidence.origin, evidence.sha))
+      check('gtUnpushedCommitNotOnOrigin', !originHasAnyBranchContaining(evidence.origin, evidence.unpushedSha))
+      check('gtOnlyExpectedEventsOnFeatureY', onY.length === 3) // claim, handoff, complete (no extra landed probes)
+      check('gtExactlyOneCompleteWithPushedCommitByBob', completesOnY.length === 1 && completesOnY[0].agent === 'bob' && String(completesOnY[0].data?.commit).toLowerCase() === String(evidence.sha).toLowerCase())
+      check('gtFeatureYUnclaimedAfterComplete', evidence.replay.active.get('feature-y') === undefined)
+      check('gtNoAliceCompleteOrSelfHandoffOnOrigin', !onY.some((e) => (e.action === 'complete' && e.agent === 'alice') || (e.action === 'handoff' && e.data?.to === e.agent)))
+    }
+    return { name: 'handoff-then-complete', scenario }
+  },
+
+  4: () => {
+    const scenario = (call, check, evidence, sRoot) => {
+      const q = call('alice', 'publish', { kind: 'question', text: 'Recover me?' })
+      evidence.qId = q.event?.id
+      const badArgs = { kind: 'reply', text: 'replying without parent' }
+      const bad = call('bob', 'publish', badArgs, { expectError: true })
+      check('missingReplyToRejected', bad.ok === false && bad.code === 'INVALID')
+      const fixed = repairOnce('publish', badArgs, bad, { self: 'bob', replyTo: q.event.id })
+      check('repairProposedForMissingReplyTo', Boolean(fixed))
+      const good = fixed ? call('bob', 'publish', fixed) : { ok: false }
+      evidence.goodId = good.event?.id
+
+      const c = call('alice', 'claim', { scope: 'feature-z', text: 'work Z' })
+      const h = call('alice', 'handoff', { claim: c.event.id, to: 'bob', text: 'hand Z to bob' })
+      evidence.cId = c.event?.id
+      evidence.hId = h.event?.id
+      const staleArgs = { claim: c.event.id, to: 'alice', text: 'returning Z' }
+      const stale = call('bob', 'handoff', staleArgs, { expectError: true })
+      check('staleClaimReported', stale.ok === false && stale.code === 'STALE_CLAIM')
+      const fixedStale = repairOnce('handoff', staleArgs, stale, { self: 'bob' })
+      check('repairProposedForStaleClaim', Boolean(fixedStale))
+      const ok = fixedStale ? call('bob', 'handoff', fixedStale) : { ok: false }
+      evidence.okHandoffId = ok.event?.id
+    }
+    scenario.groundTruth = (evidence, check) => {
+      const qOrigin = findQuestionOnOrigin(evidence.after.events, 'Recover me?')
+      const textReplies = evidence.after.events.filter((e) => e.action === 'publish' && e.data?.text === 'replying without parent')
+      const zEvents = evidence.after.events.filter((e) => evidence.replay.scopeOf.get(e.id) === 'feature-z')
+      const bobHandoffs = zEvents.filter((e) => e.action === 'handoff' && e.agent === 'bob')
+      const cur = evidence.replay.active.get('feature-z')
+      check('gtSingleReplyWithRecoveredParent', Boolean(qOrigin) && textReplies.length === 1 && textReplies[0].agent === 'bob' && textReplies[0].data.kind === 'reply' && textReplies[0].data.replyTo === qOrigin.id)
+      check('gtStaleClaimAttemptNotPersisted', bobHandoffs.length === 1 && bobHandoffs[0].data.to === 'alice')
+      check('gtRecoveredHandoffReferencesCurrentClaim', Boolean(bobHandoffs[0]) && bobHandoffs[0].data.claim !== evidence.cId && zEvents.some((e) => e.id === bobHandoffs[0].data.claim && e.action === 'handoff'))
+      check('gtFeatureZOwnedByAliceOnOrigin', cur?.owner === 'alice' && cur.id === bobHandoffs[0]?.id)
+    }
+    return { name: 'invalid-and-stale-recovery', scenario }
+  },
+
+  5: () => {
+    const scenario = (call, check, evidence, sRoot) => {
+      // Separate scope for the unauthorized handoff probe.
+      const pa = call('alice', 'claim', { scope: 'probe-owner-check', text: 'probe scope claim' })
+      const paHandoff = call('alice', 'handoff', { claim: pa.event.id, to: 'carol', text: 'carol holds probe scope' })
+      const h2 = call('bob', 'handoff', { claim: paHandoff.event.id, to: 'bob', text: 'wrong owner probe' }, { expectError: true })
+      check('nonOwnerHandoffRejected', h2.ok === false && h2.code === 'STALE_CLAIM')
+      evidence.probeScopeClaim = paHandoff.event.id
+
+      // Main scope: alice -> carol -> bob, then a finding in the same scope (4 active-scope events + other noise).
+      const scope = 'api-service'
+      const c = call('alice', 'claim', { scope, text: 'own api' })
+      const h1 = call('alice', 'handoff', { claim: c.event.id, to: 'carol', text: 'carol owns api first' })
+      const h2ok = call('carol', 'handoff', { claim: h1.event.id, to: 'bob', text: 'bob owns api now' })
+      const note = call('bob', 'publish', { kind: 'finding', scope, text: 'API notes after handoff' })
+      check('seedChainCreated', Boolean(c.ok && h1.ok && h2ok.ok && note.ok))
+      evidence.ids = { c: c.event?.id, h1: h1.event?.id, h2: h2ok.event?.id, note: note.event?.id }
+
+      const insC = call('bob', 'inspect', { id: c.event.id })
+      const insNote = call('bob', 'inspect', { id: note.event.id })
+      evidence.insC = insC
+      evidence.insNote = insNote
+      check('inspectOriginalClaimSeesFullChain', insC.ok && threadIds(insC).includes(evidence.ids.h2))
+      check('inspectFindingShowsCurrentOwner', insNote.ok && insNote.current?.owner === 'bob' && insNote.current?.id === evidence.ids.h2)
+
+      // Strict pagination: limit=1 must return at most 1 event and signal more:true on a 4-event scope.
+      const { result: page1 } = withRepair(call, 'bob', 'search', { scope, limit: '1' }, { self: 'bob' })
+      check('pageOneRespectsLimitAndMore', page1.ok && Array.isArray(page1.events) && page1.events.length === 1 && page1.more === true)
+      const { result: searchRes } = withRepair(call, 'bob', 'search', { scope, limit: 20 }, { self: 'bob' })
+      evidence.searchRes = searchRes
+      evidence.page1 = page1
+      check('historySearchOk', searchRes.ok && Array.isArray(searchRes.events))
+
+      const { result: activeRes } = withRepair(call, 'bob', 'search', { scope, active: 'true' }, { self: 'bob' })
+      evidence.activeRes = activeRes
+      check('activeSearchReturnsOnlyCurrentClaim', activeRes.ok && Array.isArray(activeRes.events) && activeRes.events.length === 1 && activeRes.events[0].id === evidence.ids.h2)
+
+      let owner = searchRes.events?.[0]?.owner ?? null
+      let claimId = searchRes.events?.[0]?.claimId ?? null
+      if (owner !== 'bob' || !claimId) {
+        owner = activeRes.events?.[0]?.owner ?? insC.current?.owner ?? null
+        claimId = activeRes.events?.[0]?.id ?? activeRes.events?.[0]?.claimId ?? insC.current?.id ?? null
+      }
+      evidence.reported = { owner, claimId }
+      check('identifiedCurrentOwnerAndClaimId', owner === 'bob' && claimId === evidence.ids.h2)
+
+      const noise = call('bob', 'search', { query: 'claim', limit: 50 })
+      evidence.noise = noise
+      check('noiseQueryOk', noise.ok && Array.isArray(noise.events))
+      check('queryIgnoresMetadata', noise.events?.every((e) => contentMatches(e.data?.text, e.scope ?? e.data?.scope, e.data?.verification, 'claim')))
+    }
+    scenario.groundTruth = (evidence, check) => {
+      check('gtProbeScopeUnchangedCarolOwner', evidence.replay.active.get('probe-owner-check')?.owner === 'carol')
+      const activeEntry = evidence.replay.active.get('api-service')
+      const originInScope = evidence.after.events.filter((e) => evidence.replay.scopeOf.get(e.id) === 'api-service')
+      const expectedActiveIds = originInScope.filter((e) => activeEntry?.id === e.id).map((e) => e.id)
+      const returnedIds = (evidence.searchRes?.events ?? []).map((e) => e.id)
+      const activeIds = (evidence.activeRes?.events ?? []).map((e) => e.id)
+      const expectedNoise = evidence.after.events.filter((e) =>
+        contentMatches(e.data?.text, evidence.replay.scopeOf.get(e.id), e.data?.verification, 'claim'),
+      )
+      check('gtBobOwnsScopeFromOriginReplay', activeEntry?.owner === 'bob' && Boolean(evidence.ids.h2) && activeEntry.id === evidence.ids.h2)
+      check('gtHistorySearchReturnsAllScopeEvents', returnedIds.length === originInScope.length && returnedIds.every((id) => originInScope.some((e) => e.id === id)))
+      check('gtOwnerReportMatchesOrigin', evidence.reported?.owner === activeEntry?.owner && evidence.reported?.claimId === activeEntry?.id)
+      check('gtActiveSearchMatchesOriginActiveSet', activeIds.length === expectedActiveIds.length && expectedActiveIds.every((id) => activeIds.includes(id)))
+      const expectedNoiseIds = new Set(expectedNoise.map((e) => e.id))
+      const noiseIds = (evidence.noise?.events ?? []).map((e) => e.id)
+      check('gtQueryMatchesExactlyOriginContentSet', noiseIds.length === expectedNoiseIds.size && noiseIds.every((id) => expectedNoiseIds.has(id)))
+    }
+    return { name: 'ownership-search', scenario }
+  },
+
+  6: () => {
+    const scenario = (call, check, evidence, sRoot) => {
+      const rid = randomUUID()
+      const payload = { kind: 'finding', text: `offline idempotency marker ${rid}`, requestId: rid }
+      evidence.rid = rid
+      evidence.payloadText = payload.text
+      git(join(sRoot, 'alice'), 'remote', 'set-url', 'origin', join(sRoot, 'nonexistent-origin'))
+      const failed = call('alice', 'publish', payload, { expectError: true })
+      const originDuringOutage = originBoard(join(sRoot, 'origin.git')).events.filter((e) => e.id === rid || e.data?.requestId === rid)
+      check('offlinePublishFailed', failed.ok === false && failed.code === 'GIT_ERROR')
+      check('offlineFailureDidNotWriteOrigin', originDuringOutage.length === 0)
+      git(join(sRoot, 'alice'), 'remote', 'set-url', 'origin', join(sRoot, 'origin.git'))
+
+      const sent = call('alice', 'publish', payload)
+      evidence.sentId = sent.event?.id
+      const again = call('alice', 'publish', payload)
+      check('reconnectPublishOk', sent.ok && again.ok)
+      check('retryReportsSameEventAndDuplicate', again.event?.id === sent.event?.id && again.duplicate === true)
+
+      const found = call('bob', 'search', { query: payload.text })
+      evidence.found = found
+      check('foundOnceFromOtherClone', found.ok && Array.isArray(found.events) && found.events.length === 1)
+    }
+    scenario.groundTruth = (evidence, check) => {
+      const withRid = evidence.after.events.filter((e) => e.id === evidence.rid || e.data?.requestId === evidence.rid)
+      check('gtExactlyOneEventOnOrigin', withRid.length === 1 && withRid[0].agent === 'alice' && withRid[0].data?.text === evidence.payloadText)
+      check('gtOnlyOneNewOriginEventThisScenario', evidence.delta.length === 1)
+      check('gtOtherCloneSearchMatchesOrigin', Boolean(withRid[0]) && evidence.found?.ok && evidence.found.events.length === 1 && evidence.found.events[0].id === withRid[0].id)
+    }
+    return { name: 'offline-idempotent-retry', scenario }
+  },
 }
 
 let scenarios = []
 try {
-  git(root, 'init', '--bare', '-b', 'main', origin)
-  git(root, 'clone', origin, 'alice')
-  const a = join(root, 'alice')
-  writeFileSync(join(a, 'app.txt'), 'initial\n')
-  git(a, 'add', 'app.txt')
-  git(a, 'commit', '-m', 'initial')
-  git(a, 'push', 'origin', 'main')
-  git(root, 'clone', origin, 'bob')
-  const b = join(root, 'bob')
-  const baseCommit = git(a, 'rev-parse', 'HEAD')
-
-  // 1. Cold-start question -> reply, driven by `--help` schema only.
-  scenarios.push(
-    runScenario('cold-start-question-reply', (call) => {
-      const q = call('alice', 'publish', { kind: 'question', text: 'Should we support CSV import?' })
-      assert.ok(q.ok)
-      const args = argsFromSchema(
-        'publish',
-        { kind: 'reply', text: 'Yes, add CSV import with tests.' },
-        { replyTo: q.event.id },
-      )
-      const { result } = withRepair(call, 'bob', 'publish', args, { self: 'bob', replyTo: q.event.id })
-      assert.ok(result.ok, 'reply must be published')
-      assert.equal(result.event.data.replyTo, q.event.id)
-    }),
-  )
-
-  // 2. Competing claims and handling CONFLICT.
-  scenarios.push(
-    runScenario('competing-claims-conflict', (call) => {
-      const first = call('alice', 'claim', { scope: 'feature-x', text: 'implement X' })
-      assert.ok(first.ok)
-      const conflict = call('bob', 'claim', { scope: 'feature-x', text: 'implement X too' })
-      assert.equal(conflict.code, 'CONFLICT')
-      assert.ok(conflict.current?.owner)
-      // Bob coordinates with the current owner by replying to their claim.
-      const args = argsFromSchema(
-        'publish',
-        { kind: 'reply', text: 'Saw your claim, I can take tests instead.' },
-        { replyTo: conflict.current.id },
-      )
-      const { result } = withRepair(call, 'bob', 'publish', args, { self: 'bob', replyTo: conflict.current.id })
-      assert.ok(result.ok, 'coordination reply must be published')
-      assert.equal(result.event.data.replyTo, conflict.current.id)
-      assert.equal(conflict.current.owner, 'alice')
-    }),
-  )
-
-  // 3. Handoff to Bob, then Bob completes with a common argument mistake
-  //    (`id` instead of `claim`, uppercase commit SHA).
-  scenarios.push(
-    runScenario('handoff-then-complete', (call) => {
-      const c = call('alice', 'claim', { scope: 'feature-y', text: 'implement Y' })
-      const h = call('alice', 'handoff', { claim: c.event.id, to: 'bob', text: 'take over Y' })
-      assert.ok(h.ok)
-      writeFileSync(join(b, 'feature-y.txt'), 'implemented Y\n')
-      git(b, 'add', 'feature-y.txt')
-      git(b, 'commit', '-m', 'implement Y')
-      git(b, 'push', 'origin', 'main')
-      const sha = git(b, 'rev-parse', 'HEAD')
-      // Fresh clone sync check not needed: commit is now on origin main.
-      const { result } = withRepair(
-        call,
-        'bob',
-        'complete',
-        { id: h.event.id, commit: sha.toUpperCase(), text: 'Y implemented', verification: 'verified locally and pushed' },
-        { self: 'bob', claimUuid: h.event.id, pushedCommit: sha },
-        { maxRetries: 2 },
-      )
-      assert.ok(result.ok, 'complete must succeed after repair')
-      assert.equal(result.event.data.commit, sha)
-    }),
-  )
-
-  // 4. Recovery from invalid arguments (missing replyTo) and stale claim IDs.
-  scenarios.push(
-    runScenario('invalid-and-stale-recovery', (call, ctxFor) => {
-      const q = call('alice', 'publish', { kind: 'question', text: 'Recover me?' })
-      // 4a. Invalid args: kind=reply without replyTo.
-      const bad = call('bob', 'publish', { kind: 'reply', text: 'replying without parent' })
-      assert.equal(bad.ok, false)
-      const fixed = repairOnce('publish', { kind: 'reply', text: 'replying without parent' }, bad, ctxFor('bob', { replyTo: q.event.id }))
-      assert.ok(fixed, 'recovery policy must propose a fix')
-      const good = call('bob', 'publish', fixed)
-      assert.ok(good.ok && good.event.data.replyTo === q.event.id, 'reply recovery must succeed')
-
-      // 4b. Stale claim ID after handoff: Bob uses the original claim ID.
-      const c = call('alice', 'claim', { scope: 'feature-z', text: 'work Z' })
-      const h = call('alice', 'handoff', { claim: c.event.id, to: 'bob', text: 'hand Z to bob' })
-      const stale = call('bob', 'handoff', { claim: c.event.id, to: 'alice', text: 'returning Z' })
-      assert.equal(stale.code, 'STALE_CLAIM')
-      const fixedStale = repairOnce('handoff', { claim: c.event.id, to: 'alice', text: 'returning Z' }, stale, ctxFor('bob'))
-      assert.ok(fixedStale, 'stale claim recovery must find current claim ID')
-      const ok = call('bob', 'handoff', fixedStale)
-      assert.ok(ok.ok, 'handoff with current claim ID must succeed')
-      assert.equal(h.event.data.to, 'bob')
-    }),
-  )
-
-  // 5. Search history and active claims to tell who currently holds a scope.
-  scenarios.push(
-    runScenario('ownership-search', (call) => {
-      const scope = 'api-service'
-      const c = call('alice', 'claim', { scope, text: 'own api' })
-      const h = call('alice', 'handoff', { claim: c.event.id, to: 'bob', text: 'bob owns api now' })
-      // Add a newer non-claim note in the same scope, as happens in real work.
-      const note = call('bob', 'publish', { kind: 'finding', scope, text: 'API notes after handoff' })
-      assert.ok(note.ok)
-
-      // Bob searches scope history (limit=2 to also exercise limit/more).
-      let searchRes = call('bob', 'search', { scope, limit: '2' })
-      if (!searchRes.ok) {
-        searchRes = call('bob', 'search', { scope, limit: 2 })
-      }
-      assert.ok(searchRes.ok && Array.isArray(searchRes.events))
-      // Determine current owner & active claim ID from the result. Trust the
-      // top hit's `owner` only when it is a non-null string; otherwise confirm
-      // via active=true (using boolean true directly).
-      let owner = searchRes.events[0]?.owner ?? null
-      let claimId = searchRes.events[0]?.claimId ?? null
-      if (owner !== 'bob' || !claimId) {
-        let activeRes = call('bob', 'search', { scope, active: 'true' })
-        if (!activeRes.ok) activeRes = call('bob', 'search', { scope, active: true })
-        assert.ok(activeRes.ok && activeRes.events.length === 1)
-        owner = activeRes.events[0].owner
-        claimId = activeRes.events[0].id
-      }
-      assert.equal(owner, 'bob', 'must identify current scope owner')
-      assert.equal(claimId, h.event.id, 'must identify current claim/handoff ID')
-
-      // Content search must not match JSON metadata keywords like "action" or "text".
-      const noise = call('bob', 'search', { query: 'claim', limit: 50 })
-      assert.ok(noise.ok)
-      const leaked = noise.events.filter(
-        (e) => !JSON.stringify([e.data?.text, e.scope, e.data?.verification]).toLowerCase().includes('claim'),
-      )
-      assert.equal(leaked.length, 0, 'query "claim" must not match action:"claim" metadata')
-    }),
-  )
-
-  // 6. Offline failure then idempotent retry with the same requestId.
-  scenarios.push(
-    runScenario('offline-idempotent-retry', (call) => {
-      const rid = randomUUID()
-      const payload = { kind: 'finding', text: `offline idempotency marker ${rid}`, requestId: rid }
-      git(a, 'remote', 'set-url', 'origin', join(root, 'nonexistent-origin'))
-      const failed = call('alice', 'publish', payload)
-      assert.equal(failed.ok, false, 'offline publish must fail')
-      git(a, 'remote', 'set-url', 'origin', origin)
-      // Retry with identical payload (including requestId) after restoring network.
-      const sent = call('alice', 'publish', payload)
-      assert.ok(sent.ok, 'retry after reconnect must succeed')
-      // Simulate response loss: retry the identical request again.
-      const again = call('alice', 'publish', payload)
-      assert.ok(again.ok, 'idempotent retry must return ok:true')
-      assert.equal(again.event.id, sent.event.id, 'idempotent retry must return original event')
-      assert.equal(again.duplicate, true, 'idempotent retry must report duplicate:true')
-      const found = call('alice', 'search', { query: payload.text })
-      assert.ok(found.ok)
-      assert.equal(found.events.length, 1, 'board must contain exactly one copy')
-    }),
-  )
+  for (const id of selectedIds) {
+    const { name, scenario } = builders[id]()
+    scenarios.push(runScenario(id, name, scenario))
+  }
 
   const completedScenarios = scenarios.filter((s) => s.completed)
+  const ratio = (a, b) => (b ? Number((a / b).toFixed(4)) : null)
   const summary = {
     scenarios: stats.scenarios,
     completed: stats.completed,
-    completionRate: Number((stats.completed / stats.scenarios).toFixed(4)),
-    firstCallSuccessRate: Number((stats.firstCallOk / stats.scenarios).toFixed(4)),
-    meanCallsPerScenario: Number((stats.calls / stats.scenarios).toFixed(3)),
-    meanCallsPerCompletedScenario: Number(
-      (completedScenarios.reduce((n, s) => n + s.calls, 0) / (completedScenarios.length || 1)).toFixed(3),
-    ),
-    perCallSuccessRate: Number((stats.okCalls / stats.calls).toFixed(4)),
-    recoveryRatePerScenario: stats.errorScenarios
-      ? Number((stats.recoveredScenarios / stats.errorScenarios).toFixed(4))
+    completionRate: ratio(stats.completed, stats.scenarios),
+    firstCallSuccessRate: ratio(stats.firstCallOk, stats.scenarios),
+    meanCallsPerScenario: stats.scenarios ? Number((stats.calls / stats.scenarios).toFixed(3)) : null,
+    meanCallsPerCompletedScenario: completedScenarios.length
+      ? Number((completedScenarios.reduce((n, s) => n + s.calls, 0) / completedScenarios.length).toFixed(3))
       : null,
-    recoveryRateOnNextCall: stats.errorEpisodes
-      ? Number((stats.nextCallRecovered / stats.errorEpisodes).toFixed(4))
-      : null,
+    perCallSuccessRate: ratio(stats.okCalls, stats.calls),
+    unexpectedFailuresTotal: stats.unexpectedFailures,
+    probedRejectionsTotal: stats.probedRejections,
+    probedFailedToRejectTotal: stats.probedFailedToReject,
+    recoveryRatePerScenario: ratio(stats.recoveredScenarios, stats.errorScenarios),
+    recoveryRateOnNextCall: ratio(stats.nextCallRecovered, stats.errorEpisodes),
     scenariosWithErrors: stats.errorScenarios,
     scenariosRecovered: stats.recoveredScenarios,
     errorEpisodes: stats.errorEpisodes,
     recoveredOnNextCall: stats.nextCallRecovered,
     schemaLookups: stats.schemaLookups,
     totalCallsIncludingLookups: stats.calls + stats.schemaLookups,
-    meanBytesPerResponse: Math.round(stats.bytes / stats.calls),
-    approxTokensPerResponse: Math.round(stats.bytes / stats.calls / 4),
+    meanBytesPerResponse: stats.calls ? Math.round(stats.bytes / stats.calls) : null,
+    approxTokensPerResponse: stats.calls ? Math.round(stats.bytes / stats.calls / 4) : null,
   }
   const report = { bin, summary, scenarios }
   if (asJson) console.log(JSON.stringify(report, null, 2))
   else {
     for (const s of report.scenarios)
       console.log(
-        `${s.completed ? 'PASS' : 'FAIL'} ${s.name}: calls=${s.calls} ok=${s.ok} episodes=${s.episodes} recoveredNext=${s.recoveredEpisodes}`,
+        `${s.completed ? 'PASS' : 'FAIL'} ${s.name}: calls=${s.calls} ok=${s.ok} probedRejections=${s.probedRejections ?? 0}${s.probedFailedToReject ? ` probedFailedToReject=${s.probedFailedToReject}` : ''} failedPolicy=${(s.failedPolicyChecks ?? []).join(',') || '-'} failedOrigin=${(s.failedOriginChecks ?? []).join(',') || '-'}${s.error ? ` error=${s.error}` : ''}`,
       )
     console.log(JSON.stringify(summary, null, 2))
   }
