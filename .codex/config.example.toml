@@ -1,0 +1,7 @@
+# Copy to .codex/config.toml in a trusted clone root after `npm ci && npm run build`.
+# Requires Codex to launch with this repository root as its working directory.
+# For untrusted directories or other clones, use instead:
+#   codex mcp add blackboard --env BOARD_REPO="/absolute/path/to/clone" -- node "/absolute/path/to/gitboard/dist/index.mjs" mcp
+[mcp_servers.blackboard]
+command = "node"
+args = ["dist/index.mjs", "mcp"]

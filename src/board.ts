@@ -31,7 +31,13 @@ export class Board {
     const tip = await this.history.tip()
     if (!tip) {
       if (last)
-        throw new BoardError('HISTORY_CHANGED', 'Board branch was deleted')
+        throw new BoardError(
+          'HISTORY_CHANGED',
+          'Board branch was deleted on origin',
+          {
+            hint: 'Confirm with git ls-remote origin refs/heads/git-board and restore the trusted append-only history. Do not delete index.sqlite or cursors to bypass this check.',
+          },
+        )
       return ''
     }
     for await (const { hash, message } of this.history.changes(last, tip)) {
@@ -42,9 +48,12 @@ export class Board {
 
   private async inspect(input: unknown) {
     const result = this.index.inspect(input)
-    if (!('commit' in result.event.data)) return result
+    const completion = [result.event, ...result.related].find(
+      (e) => e.action === 'complete',
+    )
+    if (!completion || !('commit' in completion.data)) return result
     try {
-      const patch = await this.history.patch(result.event.data.commit)
+      const patch = await this.history.patch(completion.data.commit)
       return {
         ...result,
         patch: patch.slice(0, maxPatch),
@@ -83,6 +92,10 @@ export class Board {
           throw new BoardError(
             'ID_REUSED',
             'Request ID belongs to a different operation',
+            {
+              requestId: id,
+              hint: 'Resend the original arguments with this requestId to get the original record, or generate a new requestId for a different operation.',
+            },
           )
         return { event: prior, duplicate: true }
       }
@@ -103,7 +116,10 @@ export class Board {
     throw new BoardError(
       'BUSY',
       'Concurrent writes, retry with the same requestId',
-      { requestId: id },
+      {
+        requestId: id,
+        hint: `Retry the exact same write with requestId="${id}" (changing arguments returns ID_REUSED). Search/inspect first if the push may already have landed.`,
+      },
     )
   }
 

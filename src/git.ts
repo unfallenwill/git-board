@@ -92,13 +92,18 @@ export class GitHistory {
           throw new BoardError(
             'HISTORY_CHANGED',
             'Expected linear, append-only empty-tree commits',
+            {
+              hint: 'Board history on origin was rewritten or mixed with code commits. Inspect origin refs/heads/git-board and restore a linear append-only empty-tree chain. Do not delete index.sqlite or cursors to bypass this check.',
+            },
           )
         yield { hash, message: record.slice(split + 1) }
         parent = hash
       }
     }
     if (parent !== tip)
-      throw new BoardError('HISTORY_CHANGED', 'Board history diverged')
+      throw new BoardError('HISTORY_CHANGED', 'Board history diverged', {
+        hint: 'Origin refs/heads/git-board does not extend your synced history. Restore the trusted remote history before retrying. Do not force-push, and do not delete index.sqlite or cursors to bypass this check.',
+      })
   }
 
   async commit(tip: string, event: Event) {
@@ -139,7 +144,11 @@ export class GitHistory {
     )
       throw new BoardError(
         'INVALID_COMMIT',
-        'Expected a commit pushed to an origin code branch',
+        'Expected a code commit reachable from an origin code branch',
+        {
+          commit: sha,
+          hint: 'Commit your code on a code branch, push it to origin (git push origin <branch>), and pass the full 40-char SHA from git rev-parse HEAD (not event.hash).',
+        },
       )
   }
 
