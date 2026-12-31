@@ -31,6 +31,8 @@ if (positional.length < 2) {
   process.exit(2)
 }
 const flag = (name, def) => {
+  const i = args.indexOf(`--${name}`)
+  if (i >= 0 && i + 1 < args.length && !args[i + 1].startsWith('--')) return args[i + 1]
   const hit = args.find((a) => a.startsWith(`--${name}=`))
   return hit ? hit.slice(name.length + 3) : def
 }
@@ -41,6 +43,7 @@ const scenarioFilter = flag('scenarios', '1,2,3,4,5,6')
   .map((n) => Number(n.trim()))
   .filter((n) => n >= 1 && n <= 6)
 const keep = args.includes('--keep')
+const defaultOut = `/tmp/gitboard-model-eval-${process.pid}.json`
 
 const cleanEnv = { ...process.env, LC_ALL: 'C' }
 // Avoid inheriting interactive-session messaging sockets/IDs into child runs.
@@ -348,6 +351,17 @@ for (const [label, bin] of [
         const passed = scenario.verify()
         // Bytes of tool_result content returned to the model across ALL tools.
         const contextBytes = parsed.toolResults.reduce((n, t) => n + Buffer.byteLength(t.content ?? ''), 0)
+        // Some scenarios deliberately instruct or force a specific failure:
+        // scenario 2 asks the agent to claim an already-held scope (CONFLICT is
+        // the point of the exercise); scenario 6 injects a one-shot push failure
+        // (GIT_ERROR). Errors other than those designed stimuli are "unexpected".
+        const isDesignedError = (code) =>
+          (sid === 2 && code === 'CONFLICT') || (sid === 6 && code === 'GIT_ERROR')
+        const unexpectedFailures = cliCalls.filter((c) => {
+          const code = c.out?.code ?? (c.status !== 0 ? 'NONZERO_EXIT' : null)
+          if (succeeded(c)) return false
+          return !isDesignedError(code)
+        }).length
         // Mean bytes of board CLI stdout returned in tool_result per CLI invocation.
         const cliOutputs = parsed.toolResults
           .filter((tr) => {
@@ -363,7 +377,8 @@ for (const [label, bin] of [
           cliCalls: cliCalls.length,
           discoveryCalls,
           firstCall: firstCli ? { argv: firstCli.argv, ok: firstCli.out?.ok, code: firstCli.out?.code, message: firstCli.out?.message } : null,
-          failures: cliCalls.filter((c) => c.status !== 0 || c.out?.ok === false).map((c) => ({ argv: c.argv.map((x) => x.slice(0, 80)), code: c.out?.code, message: String(c.out?.message ?? '').slice(0, 160) })),
+          failures: cliCalls.filter((c) => c.status !== 0 || c.out?.ok === false).map((c) => ({ action: c.argv[0], argv: c.argv.map((x) => x.slice(0, 80)), code: c.out?.code, message: String(c.out?.message ?? '').slice(0, 160) })),
+          unexpectedFailures,
           modelUsed: parsed.initModel,
           bashTurns: parsed.toolUses.filter((u) => u.name === 'Bash').length,
           toolErrorsSeen: cliCalls.filter((c) => c.status !== 0).length,
@@ -376,12 +391,12 @@ for (const [label, bin] of [
           stderr: proc.stderr?.slice(-500),
         }
         runsOut.push(row)
-        const outFileEarly = flag('out', '/tmp/gitboard-model-eval-report.json')
+        const outFileEarly = flag('out', defaultOut)
         writeFileSync(
           resolve(outFileEarly),
           JSON.stringify({ partial: true, model: model ?? 'environment-default', runs, currentArm: label, currentRuns: runsOut }, null, 2),
         )
-        console.log(`[${label} r${r + 1}] ${row.completed ? 'PASS' : 'FAIL'} ${row.scenario}: boardCalls=${row.cliCalls} helpCalls=${row.discoveryCalls} firstBoardOk=${row.firstCallOk}${row.firstCall && !row.firstCall.ok ? ` (${row.firstCall.code}: ${String(row.firstCall.message).slice(0, 90)})` : ''} errEpisodes=${row.errorEpisodes} ctxBytes=${row.totalToolResultBytes}`)
+        console.log(`[${label} r${r + 1}] ${row.completed ? 'PASS' : 'FAIL'} ${row.scenario}: boardCalls=${row.cliCalls} helpCalls=${row.discoveryCalls} firstBoardOk=${row.firstCallOk}${row.firstCall && !row.firstCall.ok ? ` (${row.firstCall.code}: ${String(row.firstCall.message).slice(0, 90)})` : ''} unexpectedErrs=${row.unexpectedFailures} errEpisodes=${row.errorEpisodes} ctxBytes=${row.totalToolResultBytes}`)
       } catch (error) {
         runsOut.push({ scenario: scenario.name, id: sid, completed: false, error: String(error.message ?? error) })
         console.error(`[${label} r${r + 1}] ERROR ${scenario.name}:`, error)
@@ -401,6 +416,13 @@ for (const [label, bin] of [
       completed: runsOut.filter((r) => r.completed).length,
       completionRate: Number((runsOut.filter((r) => r.completed).length / (runsOut.length || 1)).toFixed(3)),
       firstCallSuccessRate: valid.length ? Number((sum('firstCallOk') / valid.length).toFixed(3)) : 0,
+      // First-call success rate on non-stimulus tasks (excludes scenarios 2 and 6 where first failure is deliberate).
+      firstCallSuccessRateExcludingStimulusTasks: Number(
+        (valid.filter((r) => r.id !== 2 && r.id !== 6 && r.firstCallOk).length /
+          (valid.filter((r) => r.id !== 2 && r.id !== 6).length || 1)).toFixed(3),
+      ),
+      unexpectedFailuresTotal: sum('unexpectedFailures'),
+      tasksWithUnexpectedFailure: valid.filter((r) => (r.unexpectedFailures ?? 0) > 0).length,
       meanBoardCallsPerTask: Number((sum('cliCalls') / (valid.length || 1)).toFixed(2)),
       meanBoardCallsPerCompletedTask: Number(
         (valid.filter((r) => r.completed).reduce((a, r) => a + r.cliCalls, 0) / (valid.filter((r) => r.completed).length || 1)).toFixed(2),
@@ -414,7 +436,7 @@ for (const [label, bin] of [
     },
   }
 }
-const outFile = flag('out', '/tmp/gitboard-model-eval-report.json')
+const outFile = flag('out', defaultOut)
 if (outFile) {
   writeFileSync(resolve(outFile), JSON.stringify(report, null, 2))
   console.log('Full JSON report written to', resolve(outFile))
