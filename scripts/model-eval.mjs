@@ -42,7 +42,7 @@ const scenarioFilter = flag('scenarios', '1,2,3,4,5,6')
   .filter((n) => n >= 1 && n <= 6)
 const keep = args.includes('--keep')
 
-const cleanEnv = { ...process.env }
+const cleanEnv = { ...process.env, LC_ALL: 'C' }
 // Avoid inheriting interactive-session messaging sockets/IDs into child runs.
 for (const k of [
   'CLAUDE_CODE_SESSION_ID',
@@ -354,6 +354,8 @@ for (const [label, bin] of [
           agentExitedCleanly: proc.status === 0 && parsed.resultEvent?.subtype === 'success',
           cliCalls: cliCalls.length,
           discoveryCalls,
+          firstCall: firstCli ? { argv: firstCli.argv, ok: firstCli.out?.ok, code: firstCli.out?.code, message: firstCli.out?.message } : null,
+          failures: cliCalls.filter((c) => c.status !== 0 || c.out?.ok === false).map((c) => ({ argv: c.argv.map((x) => x.slice(0, 80)), code: c.out?.code, message: String(c.out?.message ?? '').slice(0, 160) })),
           modelUsed: parsed.initModel,
           bashTurns: parsed.toolUses.filter((u) => u.name === 'Bash').length,
           toolErrorsSeen: cliCalls.filter((c) => c.status !== 0).length,
@@ -366,7 +368,7 @@ for (const [label, bin] of [
           stderr: proc.stderr?.slice(-500),
         }
         runsOut.push(row)
-        console.log(`[${label} r${r + 1}] ${row.completed ? 'PASS' : 'FAIL'} ${row.scenario}: boardCalls=${row.cliCalls} helpCalls=${row.discoveryCalls} firstBoardOk=${row.firstCallOk} errEpisodes=${row.errorEpisodes} ctxBytes=${row.totalToolResultBytes} model=${row.modelUsed}`)
+        console.log(`[${label} r${r + 1}] ${row.completed ? 'PASS' : 'FAIL'} ${row.scenario}: boardCalls=${row.cliCalls} helpCalls=${row.discoveryCalls} firstBoardOk=${row.firstCallOk}${row.firstCall && !row.firstCall.ok ? ` (${row.firstCall.code}: ${String(row.firstCall.message).slice(0, 90)})` : ''} errEpisodes=${row.errorEpisodes} ctxBytes=${row.totalToolResultBytes}`)
       } catch (error) {
         runsOut.push({ scenario: scenario.name, id: sid, completed: false, error: String(error.message ?? error) })
         console.error(`[${label} r${r + 1}] ERROR ${scenario.name}:`, error)
@@ -399,10 +401,9 @@ for (const [label, bin] of [
     },
   }
 }
-const outFile = flag('out', undefined)
+const outFile = flag('out', '/tmp/gitboard-model-eval-report.json')
 if (outFile) {
-  const { writeFileSync: writeOut } = await import('node:fs')
-  writeOut(resolve(outFile), JSON.stringify(report, null, 2))
+  writeFileSync(resolve(outFile), JSON.stringify(report, null, 2))
   console.log('Full JSON report written to', resolve(outFile))
 }
 console.log('\n=== SUMMARY ===')
