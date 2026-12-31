@@ -289,7 +289,7 @@ This runs real `claude -p` sessions (one fresh session per scenario per arm, `--
 Metrics come from an instrumented `gb` wrapper's audit log and Claude Code's `stream-json` tool records, never from the model's self-report, and pass/fail is checked against `git log` on `origin` `git-board` plus active claims:
 
 - `completionRate`: scenarios whose final board state satisfies ground-truth assertions.
-- `firstCallSuccessRate`: fraction of tasks whose **first board subcommand invocation** (`read`/`search`/`inspect`/`claim`/`publish`/`handoff`/`complete`) returns `ok: true`. Calls to bare `gb` / `gb --help` for discovery are counted separately in `meanDiscoveryCallsPerTask`.
+- `firstCallSuccessRate`: fraction of tasks whose **first board subcommand invocation** (`read`/`search`/`inspect`/`claim`/`publish`/`handoff`/`complete`) returns `ok: true`. Help/discovery calls (bare `gb`, `gb --help`, `gb <cmd> --help` or `-h`) are counted separately in `meanDiscoveryCallsPerTask` — checking `--help` first is good agent behavior, not a failure.
 - `meanBoardCallsPerCompletedTask`: mean board subcommand invocations on tasks that completed (`meanBoardCallsPerTask` averages over all tasks).
 - `recoveryRateOnNextCall` (plus `errorEpisodes` / `recoveredNext` counts): fraction of failed board calls immediately followed by a succeeding board call.
 - `meanContextBytesPerTask` and `meanBytesPerCliResult`: bytes of tool-result text entering model context per task and per board CLI call. Use `--out report.json` to save the full per-task report. Pass `--model=<model>` to pin a model. With small `--runs` (e.g. 1–3), numbers are indicative samples, not a statistically tight benchmark — quote the `n` alongside them.
