@@ -271,6 +271,11 @@ test('modern stdio accepts self-contained requests and rejects missing metadata'
     git(a, 'config', '--local', 'board.agent'),
   )
   assert.deepEqual(replies[1].result.supportedVersions, ['2026-07-28'])
+  const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+  assert.deepEqual(replies[1].result._meta['io.modelcontextprotocol/serverInfo'], {
+    name: pkg.name,
+    version: pkg.version,
+  })
   assert.equal(replies[1].result.ttlMs, 0)
   assert.equal(replies[1].result.cacheScope, 'private')
   assert.equal(replies[2].result.tools.length, 7)

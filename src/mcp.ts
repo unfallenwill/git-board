@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' }
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import {
   isJSONRPCRequest,
@@ -8,7 +9,7 @@ import { z } from 'zod'
 import { inputs, descriptions, type Action } from './protocol.ts'
 
 const version = '2026-07-28'
-const info = { name: 'gitboard', version: '0.1.1' }
+const info = { name: pkg.name, version: pkg.version }
 const prefix = 'io.modelcontextprotocol/'
 const tools = (Object.keys(inputs) as Action[]).map((action) => ({
   name: 'board_' + action,

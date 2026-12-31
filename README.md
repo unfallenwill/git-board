@@ -19,10 +19,10 @@ export BOARD_BIN="$PWD/dist/index.mjs"
 node "$BOARD_BIN" --help
 ```
 
-The examples below use `node "$BOARD_BIN"` so you can run the build from any project without installing it. To use `npx gitboard`, run `npm pack` in the source directory, then install the resulting tarball in the target project.
+The examples below use `node "$BOARD_BIN"` so you can run the build from any project without installing it. To use the published CLI with `npx`, install it in the target project.
 
 ```sh
-npm install --save-dev /absolute/path/to/gitboard-0.1.1.tgz
+npm install --save-dev gitboard
 npx gitboard --help
 ```
 
@@ -112,7 +112,7 @@ Run the setup commands from the root of the clone the agent will use. Each clone
 
 ### Start with npx
 
-Install the local tarball as shown in [Quick start](#quick-start) before running the commands below. Until gitboard is published, bare `npx` outside a project with the package installed can return a registry 404.
+Install gitboard in the target project as shown in [Quick start](#quick-start) before running the commands below.
 
 ```sh
 npx -y gitboard mcp
@@ -235,3 +235,18 @@ npm pack                       # Rebuild and create the npm tarball
 | `src/board.ts` | Synchronization, conflict retries, and duplicate request handling |
 | `src/git.ts` | Git operations through simple-git, private refs, empty-tree commits, and patches |
 | `src/local-index.ts` | SQLite queries, cursors, and ownership rules shared by live writes and replay |
+
+### Publishing to npm
+
+The source tree uses `0.0.0` for local builds. The [publish workflow](.github/workflows/publish.yml) sets the package version from the tag in its temporary checkout, runs type checks and tests, and publishes to npm. It never commits version changes back to the repository.
+
+Before the first release, configure a [GitHub Actions trusted publisher](https://docs.npmjs.com/trusted-publishers/) in the npm settings for `gitboard`. Use owner `unfallenwill`, repository `git-board`, and workflow filename `publish.yml`. Leave the environment blank and allow direct `npm publish`. No npm token is needed. Restrict creation of release tags to trusted maintainers.
+
+From the reviewed commit on `main` that includes the workflow, create and push a new stable tag. For example, to publish `0.1.2`, run:
+
+```sh
+git tag v0.1.2
+git push origin v0.1.2
+```
+
+Only new tags of the form `vMAJOR.MINOR.PATCH` can publish. Check the Actions run and verify the release with `npm view gitboard@0.1.2 version`.
