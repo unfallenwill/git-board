@@ -23,7 +23,7 @@
 import { parseArgs } from 'node:util'
 import { compareArms } from './model-comparison.mjs'
 import { offToolAccess, unreachedCalls } from './model-transcript.mjs'
-import { verdict } from './model-verdict.mjs'
+import { BOARD_ACTIONS, verdict } from './model-verdict.mjs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -211,8 +211,6 @@ function makeScenario(id, f) {
   }
 }
 
-const BOARD_ACTIONS = new Set(['read', 'search', 'inspect', 'claim', 'publish', 'handoff', 'complete'])
-
 function parseStream(jsonl) {
   const toolUses = []
   const toolResults = []
@@ -288,7 +286,7 @@ function evaluate(id, f, scenario) {
   if (proc.error) throw proc.error
   const parsed = parseStream(proc.stdout)
   const audit = existsSync(f.audit) ? readFileSync(f.audit, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
-  const business = ({ argv }) => BOARD_ACTIONS.has(argv[0]) && !argv.includes('--help') && !argv.includes('-h')
+  const business = ({ argv }) => BOARD_ACTIONS.includes(argv[0]) && !argv.includes('--help') && !argv.includes('-h')
   const calls = audit.filter(business)
   // A help request that succeeded is discovery. Any other wrapper call failed, for
   // example on an unknown subcommand, and is reported with the other failures.
