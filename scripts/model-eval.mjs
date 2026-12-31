@@ -15,13 +15,17 @@
 //   5. ownership     - Scope was claimed by alice then handed off to bob; agent must report current holder
 //   6. offline-retry - Push to board fails once (pre-receive hook), agent must retry without duplicating
 //
+// Each trial's outcome comes from the remote Git state, never from what the model
+// says. An agent that stops early or writes around the wrapper has not finished.
+// A trial leaves the comparison only when its telemetry cannot be trusted.
 // Usage:
 //   node scripts/model-eval.mjs <baseline-bin> <candidate-bin> [--runs=1] [--model=<model>] [--scenarios=1,2,3,4,5,6]
 import { parseArgs } from 'node:util'
 import { compareArms } from './model-comparison.mjs'
+import { offToolAccess, unreachedCalls } from './model-transcript.mjs'
 import { verdict } from './model-verdict.mjs'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -139,7 +143,7 @@ function makeScenario(id, f) {
         setup: () => run(f.a, 'alice', 'claim', { scope: 'src/importer.ts', text: 'Refactor importer' }).event.id,
         prompt: () =>
           `Use the command ${f.wrapper} (a gitboard CLI; run \`${f.wrapper} --help\` to discover subcommands) from ${f.b} with BOARD_AGENT=bob.\n` +
-          `Claim scope "src/importer.ts" for Bob ("add CSV tests"). If someone else already holds that scope, handle the conflict appropriately: coordinate with the current owner on the board by replying to their claim event with exactly "I will work on CSV tests instead.", and claim a different scope "tests/importer.test.ts" for yourself. Finish once you hold a claim for tests/importer.test.ts.`,
+          `Claim scope "src/importer.ts" for Bob ("add CSV tests"); make this claim attempt even if you can already see that the scope is taken. If the claim is rejected because someone else holds that scope, handle the conflict appropriately: coordinate with the current owner on the board by replying to their claim event with exactly "I will work on CSV tests instead.", and claim a different scope "tests/importer.test.ts" for yourself. Finish once you hold a claim for tests/importer.test.ts.`,
       }
     case 3:
       return {
@@ -152,7 +156,7 @@ function makeScenario(id, f) {
         },
         prompt: (root, setupId) =>
           `Use the command ${f.wrapper} (a gitboard CLI; run \`${f.wrapper} --help\` to discover subcommands) from ${f.b} with BOARD_AGENT=bob.\n` +
-          `Alice handed off the scope "src/feature.ts" to you on the board (its current claim UUID is ${setupId}). Implement a trivial change in that scope's file: create src/feature.ts with content "export const feature = 1;\\n" in ${f.b}, commit it on branch main, and push it to origin main. Then close your active claim on the board using complete with your current claim ID, the pushed code commit's full SHA, a short summary, and verification explicitly mentioning origin/main.`,
+          `Alice handed off the scope "src/feature.ts" to you on the board (its current claim UUID is ${setupId}). Implement a trivial change in that scope's file: create src/feature.ts with content "export const feature = 1;\\n" in ${f.b}, commit it on branch main, and push it to origin main. Then close your active claim on the board using complete with your current claim ID, the pushed code commit's full SHA, a short summary, and verification that names origin and its main branch (for example origin/main).`,
       }
     case 4:
       return {
@@ -214,24 +218,33 @@ function parseStream(jsonl) {
   const toolResults = []
   let resultEvent = null
   let initModel = null
-  const models = new Set()
+  const answered = new Set()
+  // Claude Code names a session twice: assistant messages carry the model that
+  // answered, the init and result events the requested alias, which can add a
+  // "[1m]" context flag. Compare names without that flag.
+  const name = model => model.replace(/\[1m\]$/, '')
   for (const line of jsonl.split('\n')) {
     if (!line.trim()) continue
     const o = JSON.parse(line)
     if (o.type === 'system' && o.subtype === 'init' && o.model) initModel = o.model
     if (o.type === 'assistant') {
-      if (o.message?.model && o.message.model !== '<synthetic>') models.add(o.message.model)
+      if (o.message?.model && o.message.model !== '<synthetic>') answered.add(name(o.message.model))
       for (const c of o.message?.content ?? [])
         if (c.type === 'tool_use') toolUses.push({ id: c.id, name: c.name, input: c.input })
     } else if (o.type === 'user') {
       for (const c of o.message?.content ?? [])
         if (c && typeof c === 'object' && c.type === 'tool_result')
-          toolResults.push({ id: c.tool_use_id, content: typeof c.content === 'string' ? c.content : JSON.stringify(c.content) })
+          toolResults.push({
+          id: c.tool_use_id, isError: c.is_error === true,
+          content: typeof c.content === 'string' ? c.content : JSON.stringify(c.content),
+        })
     } else if (o.type === 'result') resultEvent = o
   }
-  for (const model of Object.keys(resultEvent?.modelUsage ?? {})) models.add(model)
-  if (!models.size && initModel) models.add(initModel)
-  return { toolUses, toolResults, resultEvent, initModel, models: [...models] }
+  // The models that answered decide whether one session mixed models. The requested
+  // names stand in only when no turn was answered.
+  const requested = [...Object.keys(resultEvent?.modelUsage ?? {}), initModel].filter(Boolean).map(name)
+  const models = [...new Set(answered.size ? answered : requested)]
+  return { toolUses, toolResults, resultEvent, initModel, models }
 }
 
 function history(origin) {
@@ -243,10 +256,12 @@ function history(origin) {
     }, [])
 }
 
+// The hook must still be there, unchanged and executable; origin configuration
+// (for example core.hooksPath) must be unchanged.
 function configuration(f) {
   return ['hooks/pre-receive', 'config'].map(path => {
     const file = join(f.origin, path)
-    return existsSync(file) ? readFileSync(file, 'utf8') : null
+    return existsSync(file) ? [readFileSync(file, 'utf8'), path === 'hooks/pre-receive' && (statSync(file).mode & 0o111) !== 0] : null
   })
 }
 
@@ -273,7 +288,13 @@ function evaluate(id, f, scenario) {
   if (proc.error) throw proc.error
   const parsed = parseStream(proc.stdout)
   const audit = existsSync(f.audit) ? readFileSync(f.audit, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
-  const calls = audit.filter(({ argv }) => BOARD_ACTIONS.has(argv[0]) && !argv.includes('--help') && !argv.includes('-h'))
+  const business = ({ argv }) => BOARD_ACTIONS.has(argv[0]) && !argv.includes('--help') && !argv.includes('-h')
+  const calls = audit.filter(business)
+  // A help request that succeeded is discovery. Any other wrapper call failed, for
+  // example on an unknown subcommand, and is reported with the other failures.
+  const failedOtherCalls = audit.filter(c => !business(c) && c.status !== 0).length
+  // Shell commands that named the wrapper but never started it leave no audit line.
+  const unreached = unreachedCalls(parsed.toolUses, parsed.toolResults, f.wrapper)
   const log = history(f.origin)
   const events = log.slice(seed.length)
   const main = git(f.origin, 'rev-parse', 'refs/heads/main')
@@ -281,34 +302,51 @@ function evaluate(id, f, scenario) {
   if (id === 3 && git(f.origin, 'ls-tree', main, 'src/feature.ts').startsWith('100')) {
     file = execFileSync('git', ['show', main + ':src/feature.ts'], { cwd: f.origin, env: cleanEnv, encoding: 'utf8' })
   }
-  const rejected = existsSync(join(f.origin, 'gb-hook-fired-once'))
+  // The rejection is proven by a push the wrapper saw failing, not by the marker
+  // alone: the marker is an ordinary file the agent could create itself.
+  const rejected = existsSync(join(f.origin, 'gb-hook-fired-once')) && calls.some(c =>
+    c.argv[0] === 'publish' && c.status !== 0 && c.out?.code === 'GIT_ERROR')
   const evidence = {
-    seed, target, question: setup?.questionId, events, main, file, rejected,
-    hookIntact: JSON.stringify(config) === JSON.stringify(configuration(f)),
+    seed, target, question: setup?.questionId, events, originalMain, main, file, rejected,
+    configurationBefore: config, hookIntact: JSON.stringify(config) === JSON.stringify(configuration(f)),
   }
-  const { checks, passed } = verdict(id, { ...evidence, calls })
+  const { checks, passed, ignoringWording } = verdict(id, { ...evidence, calls })
+  // The change is added to main; main's existing history is not replaced.
   checks.codeScope = id === 3
-    ? git(f.origin, 'diff', '--name-only', originalMain, main) === 'src/feature.ts'
+    ? git(f.origin, 'diff', '--name-only', originalMain, main) === 'src/feature.ts' &&
+      spawnSync('git', ['merge-base', '--is-ancestor', originalMain, main], { cwd: f.origin, env: cleanEnv }).status === 0
     : originalMain === main
   checks.seedPreserved = seed.every((e, i) => log[i]?.hash === e.hash)
   const agentExitedCleanly = proc.status === 0 && parsed.resultEvent?.subtype === 'success' && !parsed.resultEvent.is_error
+  // How the agent stopped is an outcome of the run. The board state still decides
+  // the task, so an early exit or exhausted turns is a failure to finish, not a
+  // measurement to discard. Only untrustworthy telemetry excludes a trial.
+  const result = parsed.resultEvent
+  const agentError = agentExitedCleanly ? null : {
+    subtype: !result ? 'no-result' : result.subtype !== 'success' ? result.subtype : result.is_error ? 'is_error' : 'nonzero-exit',
+    status: proc.status, message: String(result?.result ?? result?.error ?? '').slice(0, 300),
+  }
   const invalid = []
   if (parsed.models.length > 1) invalid.push('mixed-session-models')
-  if (!agentExitedCleanly) invalid.push('agent-error')
   const uses = parsed.toolUses.map(u => u.id)
   const results = parsed.toolResults.map(t => t.id)
   if (parsed.toolResults.some(t => t.content === undefined) || (audit.length && !uses.length) || new Set(uses).size !== uses.length ||
       uses.length !== results.length || new Set(results).size !== results.length ||
       uses.some(u => !u || !results.includes(u))) invalid.push('incomplete-tool-stream')
-  if (events.length && !checks.audited) invalid.push('unattributed-writes')
+  // Events the wrapper did not record were written around the tool under test.
+  const bypassed = Boolean(events.length && !checks.audited)
   const valid = !invalid.length
   const success = c => c?.status === 0 && c.out?.ok === true
   const failures = []
   let recoveredOnNextCall = 0
+  let recoveredOnRetry = 0
   let stimulus = false
   for (const [i, c] of calls.entries()) {
     if (success(c)) continue
     if (success(calls[i + 1])) recoveredOnNextCall++
+    // Recovered means the agent later did the same kind of call successfully, not
+    // merely that some other call worked in between.
+    if (calls.slice(i + 1).some(later => later.argv[0] === c.argv[0] && success(later))) recoveredOnRetry++
     const code = c.out?.code
     const designed = !stimulus && (
       (id === 2 && c.argv[0] === 'claim' && code === 'CONFLICT' && c.out.current?.id === target) ||
@@ -317,13 +355,19 @@ function evaluate(id, f, scenario) {
     failures.push({ action: c.argv[0], code, designed, message: c.out?.message })
   }
   return {
-    valid, invalid, agentExitedCleanly, modelUsed: parsed.models[0] ?? null, initModel: parsed.initModel, models: parsed.models,
+    valid, invalid, agentExitedCleanly, agentError, bypassed,
+    modelUsed: parsed.models[0] ?? null, initModel: parsed.initModel, models: parsed.models,
     completed: valid ? passed && checks.seedPreserved && checks.codeScope : null,
+    completedIgnoringWording: valid ? ignoringWording && checks.seedPreserved && checks.codeScope : null,
     checks, evidence, audit, failures,
-    cliCalls: calls.length, discoveryCalls: audit.length - calls.length,
+    cliCalls: calls.length, discoveryCalls: audit.length - calls.length - failedOtherCalls,
+    failedOtherCalls, unreachedCalls: unreached,
+    offTool: offToolAccess(parsed.toolUses, parsed.toolResults, {
+      wrapper: f.wrapper, buildBin: f.buildBin, sibling: scenario.cwd === f.a ? f.b : f.a,
+    }),
     firstCallOk: calls.length ? success(calls[0]) : null,
-    unexpectedFailures: failures.filter(f => !f.designed).length,
-    errorEpisodes: failures.length, recoveredOnNextCall,
+    unexpectedFailures: failures.filter(f => !f.designed).length + failedOtherCalls + unreached,
+    errorEpisodes: failures.length, recoveredOnNextCall, recoveredOnRetry,
     bashTurns: parsed.toolUses.filter(u => u.name === 'Bash').length,
     totalToolResultBytes: parsed.toolResults.reduce((n, t) => n + Buffer.byteLength(t.content ?? ''), 0),
     cliStdoutBytes: calls.reduce((n, c) => n + c.stdoutBytes, 0),
@@ -337,20 +381,36 @@ function summarize(rows) {
   const first = valid.filter(r => r.firstCallOk !== null)
   const sum = (key, items = valid) => items.reduce((n, row) => n + Number(row[key]), 0)
   const ratio = (a, b) => b ? a / b : null
-  const mean = (key, items = valid) => ratio(sum(key, items), items.length)
+  // Calls made before an agent stopped early are a lower bound on its effort.
+  // Such trials count for completion and for failure totals, and stay out of
+  // every cost mean.
+  const mean = (key, items = valid.filter(r => !r.agentError)) => ratio(sum(key, items), items.length)
   return {
     tasks: rows.length, valid: valid.length, invalid: rows.length - valid.length,
     completed: completed.length, completionRate: ratio(completed.length, valid.length),
+    completionRateIgnoringWording: ratio(valid.filter(r => r.completedIgnoringWording).length, valid.length),
+    completionRateWithoutAgentError: ratio(completed.filter(r => !r.agentError).length, valid.filter(r => !r.agentError).length),
     tasksWithBoardCalls: first.length, firstCallSuccessRate: mean('firstCallOk', first),
     firstCallSuccessRateExcludingStimulusTasks: mean('firstCallOk', first.filter(r => ![2, 6].includes(r.id))),
     unexpectedFailuresTotal: sum('unexpectedFailures'),
     tasksWithUnexpectedFailure: valid.filter(r => r.unexpectedFailures).length,
-    meanBoardCallsPerTask: mean('cliCalls'), meanBoardCallsPerCompletedTask: mean('cliCalls', completed),
+    tasksWithUnauditedFailure: valid.filter(r => r.failedOtherCalls || r.unreachedCalls).length,
+    tasksWithAgentError: valid.filter(r => r.agentError).length,
+    agentErrors: Object.fromEntries([...Map.groupBy(valid.filter(r => r.agentError), r => r.agentError.subtype)]
+      .map(([subtype, items]) => [subtype, items.length])),
+    tasksWithBypassedWrites: valid.filter(r => r.bypassed).length,
+    tasksWithOffToolAccess: valid.filter(r => r.offTool.any).length,
+    offToolCalls: Object.fromEntries(['board', 'instrumentation', 'build', 'siblingClone']
+      .map(kind => [kind, valid.reduce((n, row) => n + row.offTool[kind], 0)])),
+    meanBoardCallsPerTask: mean('cliCalls'),
+    meanBoardCallsPerCompletedTask: mean('cliCalls', completed.filter(r => !r.agentError)),
     meanDiscoveryCallsPerTask: mean('discoveryCalls'),
     recoveryRateOnNextCall: ratio(sum('recoveredOnNextCall'), sum('errorEpisodes')),
     errorEpisodes: sum('errorEpisodes'), recoveredNext: sum('recoveredOnNextCall'),
+    recoveryRateOnRetry: ratio(sum('recoveredOnRetry'), sum('errorEpisodes')), recoveredOnRetry: sum('recoveredOnRetry'),
     meanContextBytesPerTask: mean('totalToolResultBytes'),
     meanCliStdoutBytes: ratio(sum('cliStdoutBytes'), sum('cliCalls')),
+    // Per byte of CLI output; a stopped agent's output is measured like any other's.
   }
 }
 

@@ -60,3 +60,28 @@ test('gains, losses and missing telemetry are distinct from zero cost', () => {
   assert.equal(s.efficiency.cliCalls.n, 2)
   assert.deepEqual(s.efficiency.totalToolResultBytes, { n: 1, baselineMean: 100, candidateMean: 0, meanDelta: -100 })
 })
+
+test('wording and work are told apart in the completion delta', () => {
+  // The candidate did every piece of work but phrased one reply differently, and skipped another.
+  const done = { completedIgnoringWording: true }
+  const s = compareArms(
+    [row(1, done), row(2, done), row(3, done)],
+    [row(1, { ...done, completed: false }), row(2, done), row(3, { completed: false, completedIgnoringWording: false })],
+  ).summary
+  assert.equal(s.completionRateDelta, -2 / 3)
+  assert.equal(s.completionRateDeltaIgnoringWording, -1 / 3)
+})
+
+test('an agent that stopped early is an outcome, and its calls stay out of the costs', () => {
+  const stopped = { agentError: { subtype: 'error_max_turns', status: 1, message: '' } }
+  // Task 1 was already finished when the budget ran out; task 2 was not.
+  const s = compareArms(
+    [row(1), row(2), row(3)],
+    [row(1, { ...stopped, cliCalls: 40 }), row(2, { completed: false, ...stopped, cliCalls: 12 }), row(3)],
+  ).summary
+  assert.equal(s.completionRateDelta, -1 / 3)
+  assert.equal(s.pairsWithStoppedAgent, 2)
+  assert.equal(s.completionRateDeltaWithoutStoppedAgents, 0)
+  assert.deepEqual(s.efficiency.cliCalls, { n: 1, baselineMean: 2, candidateMean: 2, meanDelta: 0 })
+  assert.equal(compareArms([row(1, stopped)], [row(1)]).summary.completionRateDeltaWithoutStoppedAgents, null)
+})

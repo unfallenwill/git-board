@@ -33,11 +33,23 @@ function pairedCost(pairs, key) {
   }
 }
 
+const stoppedEarly = row => Boolean(row.agentError)
+const completionRateDelta = (pairs, key = 'completed') => {
+  if (!pairs.length) return null
+  const baselineOnly = pairs.filter(([a, b]) => a[key] && !b[key]).length
+  const candidateOnly = pairs.filter(([a, b]) => !a[key] && b[key]).length
+  return (candidateOnly - baselineOnly) / pairs.length
+}
+
 function summarize(pairs) {
   const n = pairs.length
   const both = pairs.filter(([a, b]) => a.completed && b.completed)
   const baselineOnly = pairs.filter(([a, b]) => a.completed && !b.completed).length
   const candidateOnly = pairs.filter(([a, b]) => !a.completed && b.completed).length
+  const stopped = pairs.filter(([a, b]) => stoppedEarly(a) || stoppedEarly(b))
+  // An agent stopped early by the turn budget leaves a truncated trail. Its task
+  // outcome counts; its call counts are a lower bound and stay out of the costs.
+  const finished = rows => rows.filter(([a, b]) => !stoppedEarly(a) && !stoppedEarly(b))
   return {
     n,
     bothCompleted: both.length,
@@ -45,7 +57,10 @@ function summarize(pairs) {
     candidateOnly,
     neither: n - both.length - baselineOnly - candidateOnly,
     completionRateDelta: (candidateOnly - baselineOnly) / n,
-    efficiency: Object.fromEntries([...metrics, 'totalWrapperCalls'].map((key) => [key, pairedCost(both, key)])),
+    completionRateDeltaIgnoringWording: completionRateDelta(pairs.filter(([a, b]) => typeof a.completedIgnoringWording === 'boolean' && typeof b.completedIgnoringWording === 'boolean'), 'completedIgnoringWording'),
+    pairsWithStoppedAgent: stopped.length,
+    completionRateDeltaWithoutStoppedAgents: completionRateDelta(finished(pairs)),
+    efficiency: Object.fromEntries([...metrics, 'totalWrapperCalls'].map((key) => [key, pairedCost(finished(both), key)])),
   }
 }
 
