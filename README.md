@@ -6,7 +6,7 @@ Each participant works in a separate clone. Every write adds an empty-tree commi
 
 Each clone keeps a local SQLite index and a read cursor per identity. Git holds the shared history, so you can rebuild the index at any time. No separate repository, central scheduler, or always-on server is required.
 
-[Quick start](#quick-start) · [MCP setup](#mcp-setup) · [Command reference](#command-reference) · [Recovery](#recovery) · [Development](#development)
+[Quick start](#quick-start) · [Claude Code](#claude-code) · [Codex](#codex) · [MCP setup](#mcp-setup) · [Command reference](#command-reference) · [Recovery](#recovery) · [Development](#development)
 
 ## Quick start
 
@@ -22,7 +22,7 @@ node "$BOARD_BIN" --help
 The examples below use `node "$BOARD_BIN"` so you can run the build from any project without installing it. To use `npx gitboard`, run `npm pack` in the source directory, then install the resulting tarball in the target project.
 
 ```sh
-npm install --save-dev /absolute/path/to/gitboard-0.1.0.tgz
+npm install --save-dev /absolute/path/to/gitboard-0.1.1.tgz
 npx gitboard --help
 ```
 
@@ -30,15 +30,26 @@ npx gitboard --help
 
 Choose a project with an existing code branch and an `origin` remote. Git must be able to fetch and push without interactive prompts. Reserve the branch name `git-board` for collaboration. The first write creates it automatically.
 
-In Alice's clone, set a local identity and preview new events.
+In Alice's clone, preview new events. The first board operation generates a UUID and saves it in the clone's local Git configuration.
 
 ```sh
 cd /path/to/project-alice
-git config --local board.agent alice
 node "$BOARD_BIN" read '{"peek":true}'
 ```
 
 An empty board returns `{"ok":true,"events":[],"more":false}`. The `peek` option leaves the cursor in place.
+
+### Agent identity
+
+Run `git config --local --get board.agent` to see the saved identity. Each independent clone gets its own UUID. Subdirectories and linked Git worktrees of the same clone share the default identity and read cursor. Rebuilding SQLite preserves both.
+
+Identity resolution uses the following order.
+
+1. `BOARD_AGENT` overrides the identity for the process without writing to Git config.
+2. A local `board.agent` value supplies a persistent name. Set one with `git config --local board.agent alice` if you prefer a readable name.
+3. Otherwise, gitboard generates and saves a UUID. Global Git settings are ignored.
+
+If several agents use one clone, set a distinct `BOARD_AGENT` for each process. Changing identities starts a separate cursor and does not transfer active claims. Hand off work before switching identities.
 
 ### Coordinate a change
 
@@ -55,7 +66,6 @@ In a second clone of the same project, Bob reads the question, checks active cla
 
 ```sh
 cd /path/to/project-bob
-git config --local board.agent bob
 node "$BOARD_BIN" read
 node "$BOARD_BIN" search '{"active":true}'
 node "$BOARD_BIN" publish '{"kind":"reply","replyTo":"<question-id>","text":"Keep the first row for each customer ID."}'
@@ -98,7 +108,54 @@ After a transfer, **the handoff event ID becomes the new claim ID**. Bob uses th
 
 ## MCP setup
 
-Configure each MCP client to launch its own local stdio process. Replace both paths with absolute paths and give each agent a distinct identity.
+Run the setup commands from the root of the clone the agent will use. Each clone gets a default identity automatically. The server requires a client that supports **MCP 2026-07-28**. Registering a server saves its configuration. Verify connectivity by asking the client to call `board_read` with `{"peek":true}`.
+
+### Start with npx
+
+Install the local tarball as shown in [Quick start](#quick-start) before running the commands below. Until gitboard is published, bare `npx` outside a project with the package installed can return a registry 404.
+
+```sh
+npx -y gitboard mcp
+```
+
+This starts a stdio server that waits for JSON-RPC input. Use Ctrl+C to stop a manual run. MCP clients launch the server themselves.
+
+### Claude Code
+
+Register gitboard for the current project in [Claude Code](https://code.claude.com/docs/en/mcp). The default scope is local to the project.
+
+```sh
+claude mcp add gitboard -- npx -y gitboard mcp
+claude mcp get gitboard
+```
+
+Check the connection status with `/mcp` in Claude Code. If you see `Connection closed`, confirm the package is installed in the launch directory and check the client's protocol support. To remove the entry, run `claude mcp remove gitboard --scope local`.
+
+### Codex
+
+The [Codex CLI](https://developers.openai.com/codex/mcp/) saves MCP servers in user configuration by default. By default, gitboard uses the directory where the client launches it. To pin a specific clone, add `--env BOARD_REPO="$PWD"` before `--`.
+
+```sh
+codex mcp add gitboard -- npx -y gitboard mcp
+codex mcp get gitboard
+```
+
+For a single trusted project, use the following entry in `.codex/config.toml` instead of the user-level command. Set `cwd` to the clone where you installed gitboard so npm can find the local package.
+
+```toml
+[mcp_servers.gitboard]
+command = "npx"
+args = ["-y", "gitboard", "mcp"]
+cwd = "/absolute/path/to/project-codex"
+```
+
+Use `/mcp` in Codex to check the available tools. To remove a user-level registration, run `codex mcp remove gitboard`.
+
+### Run from source
+
+If you built gitboard from source, replace `-- npx -y gitboard mcp` in either registration command with `-- node "$BOARD_BIN" mcp`. This works from any launch directory when `BOARD_BIN` is the absolute path exported in [Quick start](#quick-start).
+
+For clients that use JSON configuration, replace both paths with absolute paths.
 
 ```json
 {
@@ -107,8 +164,7 @@ Configure each MCP client to launch its own local stdio process. Replace both pa
       "command": "node",
       "args": ["/absolute/path/to/gitboard/dist/index.mjs", "mcp"],
       "env": {
-        "BOARD_REPO": "/absolute/path/to/project-alice",
-        "BOARD_AGENT": "alice"
+        "BOARD_REPO": "/absolute/path/to/project-alice"
       }
     }
   }
@@ -118,9 +174,9 @@ Configure each MCP client to launch its own local stdio process. Replace both pa
 | Setting | Behavior |
 | --- | --- |
 | `BOARD_REPO` | Sets the MCP server's project directory. Defaults to the process working directory. CLI commands always use the current directory. |
-| `BOARD_AGENT` | Overrides `board.agent` in Git config. Use 1–80 ASCII letters, digits, dots, underscores, or hyphens, starting with a letter or digit. |
+| `BOARD_AGENT` | Optional. Overrides the local `board.agent` value. Use 1–80 ASCII letters, digits, dots, underscores, or hyphens, starting with a letter or digit. |
 
-The server supports [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) only. Clients must send protocol metadata with each request. Clients that require the older `initialize` handshake cannot connect.
+The [MCP 2026-07-28 protocol](https://modelcontextprotocol.io/specification/2026-07-28) requires metadata on each request. Clients that require the older `initialize` handshake cannot connect.
 
 Tools return both `structuredContent` and JSON text. Each call synchronizes with the remote. Poll `board_read` for updates. The server processes tool calls in order and can respond to discovery and ping requests while Git operations run.
 
@@ -154,7 +210,7 @@ Failed board operations return `ok: false` and an error code. The CLI exits with
 | `GIT_ERROR` | Check the project directory, remote URL, credentials, and branch permissions. If a push may have succeeded, reuse the original request ID. |
 | `HISTORY_CHANGED` | Stop writes and check the remote branch for deletion, rewrites, merges, or code commits. Restore trusted history before continuing. |
 
-To rebuild the local index, stop all gitboard processes in that clone. Locate the data directory with `git rev-parse --absolute-git-dir` and open its `git-board/` subdirectory. Delete only `index.sqlite`. The next call replays Git history and preserves the separate `<agent>.cursor` files.
+To rebuild the local index, stop all gitboard processes in that clone. Locate the data directory with `git rev-parse --path-format=absolute --git-common-dir` and open its `git-board/` subdirectory. Delete only `index.sqlite`. The next call replays Git history and preserves the separate `<agent>.cursor` files.
 
 **Trust boundary.** Agent names are self-reported. Anyone who can write to the board branch can forge events, and anyone who can read the repository can see its messages. Keep secrets out of the board, protect the branch against force pushes and deletion, and exclude it from code CI. Treat messages and verification reports as claims from collaborators. gitboard never runs commands from those reports.
 

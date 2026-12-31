@@ -1,7 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, execFile } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -41,7 +47,13 @@ function fixture(t) {
   git(root, 'clone', origin, b)
   return { a, b, origin }
 }
-function call(cwd, action, data = {}, ok = true) {
+function call(
+  cwd,
+  action,
+  data = {},
+  ok = true,
+  agent = cwd.split('/').at(-1),
+) {
   return new Promise((resolve, reject) => {
     execFile(
       'bash',
@@ -56,7 +68,7 @@ function call(cwd, action, data = {}, ok = true) {
         action,
         JSON.stringify(data),
       ],
-      { cwd, env: { ...env, BOARD_AGENT: cwd.split('/').at(-1) } },
+      { cwd, env: { ...env, BOARD_AGENT: agent ?? undefined } },
       (err, out, stderr) => {
         try {
           const result = JSON.parse(out)
@@ -244,7 +256,7 @@ test('modern stdio accepts self-contained requests and rejects missing metadata'
     {
       cwd: a,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...env, BOARD_AGENT: 'alice' },
+      env: { ...env, BOARD_AGENT: undefined },
       encoding: 'utf8',
     },
   )
@@ -254,6 +266,10 @@ test('modern stdio accepts self-contained requests and rejects missing metadata'
     .map((s) => JSON.parse(s))
     .sort((a, b) => a.id - b.id)
   assert.equal(replies[0].result.structuredContent.ok, true)
+  assert.equal(
+    replies[0].result.structuredContent.event.agent,
+    git(a, 'config', '--local', 'board.agent'),
+  )
   assert.deepEqual(replies[1].result.supportedVersions, ['2026-07-28'])
   assert.equal(replies[2].result.tools.length, 7)
   assert.equal(replies[3].error.code, -32602)
@@ -306,4 +322,47 @@ test('a rejected push never creates a local claim', async (t) => {
   rmSync(hook)
   await call(a, 'claim', data)
   assert.equal(git(origin, 'rev-list', '--count', 'git-board'), '1')
+})
+
+test('first use persists one UUID per clone, even across concurrent processes', async (t) => {
+  const { a, b, origin } = fixture(t)
+  writeFileSync(join(env.HOME, '.gitconfig'), '[board]\n agent = global-name\n')
+  const nested = join(a, 'nested')
+  mkdirSync(nested)
+  const publish = (cwd, text) =>
+    call(cwd, 'publish', { kind: 'finding', text }, true, null)
+  const results = await Promise.all([publish(a, 'one'), publish(nested, 'two')])
+  const id = git(a, 'config', '--local', '--get-all', 'board.agent')
+  assert.match(
+    id,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  )
+  for (const result of results) assert.equal(result.event.agent, id)
+  assert.equal(git(origin, 'log', '-1', '--format=%an', 'git-board'), id)
+  assert.equal((await call(nested, 'read', {}, true, null)).events.length, 2)
+  rmSync(join(a, '.git/git-board/index.sqlite'))
+  assert.equal((await call(a, 'read', {}, true, null)).events.length, 0)
+  const linked = join(env.HOME, 'linked')
+  git(a, 'worktree', 'add', '--detach', linked, 'HEAD')
+  assert.equal((await call(linked, 'read', {}, true, null)).events.length, 0)
+  const other = await publish(b, 'three')
+  assert.notEqual(other.event.agent, id)
+  assert.equal(other.event.agent, git(b, 'config', '--local', 'board.agent'))
+  assert.notEqual(other.event.agent, 'global-name')
+})
+
+test('explicit identities take precedence without changing local config', async (t) => {
+  const { a } = fixture(t)
+  const message = { kind: 'question', text: 'Who is here?' }
+  const config = join(a, '.git/config')
+  const before = readFileSync(config, 'utf8')
+  assert.equal((await call(a, 'publish', message)).event.agent, 'alice')
+  assert.equal(readFileSync(config, 'utf8'), before)
+  git(a, 'config', '--local', 'board.agent', 'local-user')
+  assert.equal(
+    (await call(a, 'publish', message, true, null)).event.agent,
+    'local-user',
+  )
+  assert.equal((await call(a, 'publish', message)).event.agent, 'alice')
+  assert.equal(git(a, 'config', '--local', 'board.agent'), 'local-user')
 })

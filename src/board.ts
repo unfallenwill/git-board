@@ -16,16 +16,11 @@ export class Board {
   private constructor(
     private history: GitHistory,
     private index: LocalIndex,
-    private agent: string,
   ) {}
   static async open() {
     const history = new GitHistory()
-    const { dir, agent } = await history.context()
-    return new Board(
-      history,
-      LocalIndex.open(join(dir, 'git-board'), agent),
-      agent,
-    )
+    const dir = await history.directory()
+    return new Board(history, LocalIndex.open(join(dir, 'git-board')))
   }
   close() {
     this.index.close()
@@ -61,8 +56,10 @@ export class Board {
   }
 
   private async execute(action: Action, input: unknown) {
+    // The index transaction serializes first-time identity creation across processes.
+    const agent = await this.history.resolveAgent()
     let tip = await this.sync()
-    if (action === 'read') return this.index.read(input)
+    if (action === 'read') return this.index.read(input, agent)
     if (action === 'search') return this.index.search(input)
     if (action === 'inspect') return this.inspect(input)
     const data = write[action].parse(input)
@@ -70,7 +67,7 @@ export class Board {
     const event: Event = {
       v: 1,
       id,
-      agent: this.agent,
+      agent,
       time: new Date().toISOString(),
       action,
       data,
@@ -80,7 +77,7 @@ export class Board {
       if (prior) {
         if (
           prior.action !== action ||
-          prior.agent !== this.agent ||
+          prior.agent !== agent ||
           !isDeepStrictEqual(prior.data, data)
         )
           throw new BoardError(

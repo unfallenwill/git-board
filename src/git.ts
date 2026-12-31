@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { devNull } from 'node:os'
 import { simpleGit } from 'simple-git'
 import { BoardError, identity, type Event } from './protocol.ts'
@@ -26,22 +27,22 @@ export class GitHistory {
     timeout: { block: 60000 },
   }).env(gitEnvironment())
 
-  async context() {
+  directory() {
+    return this.git.revparse(['--path-format=absolute', '--git-common-dir'])
+  }
+
+  async resolveAgent() {
     const name =
-      process.env.BOARD_AGENT || (await this.git.getConfig('board.agent')).value
-    if (!name)
-      throw new BoardError(
-        'NO_AGENT',
-        'Set BOARD_AGENT or git config --local board.agent <name>',
-      )
-    const agent = identity.parse(name)
-    const dir = await this.git.revparse(['--absolute-git-dir'])
+      process.env.BOARD_AGENT ||
+      (await this.git.getConfig('board.agent', 'local')).value
+    const agent = name ? identity.parse(name) : randomUUID()
+    if (!name) await this.git.addConfig('board.agent', agent, false, 'local')
     this.git
       .env('GIT_AUTHOR_NAME', agent)
       .env('GIT_COMMITTER_NAME', agent)
       .env('GIT_AUTHOR_EMAIL', 'board@localhost')
       .env('GIT_COMMITTER_EMAIL', 'board@localhost')
-    return { dir, agent }
+    return agent
   }
 
   // An empty tree is zero bytes. Avoid mktree reading the transport's stdin.

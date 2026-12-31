@@ -8,7 +8,7 @@ import { z } from 'zod'
 import { inputs, descriptions, type Action } from './protocol.ts'
 
 const version = '2026-07-28'
-const info = { name: 'gitboard', version: '0.1.0' }
+const info = { name: 'gitboard', version: '0.1.1' }
 const prefix = 'io.modelcontextprotocol/'
 const tools = (Object.keys(inputs) as Action[]).map((action) => ({
   name: 'board_' + action,

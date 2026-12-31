@@ -27,7 +27,9 @@
 
 ## 本地数据与恢复
 
-- 读取包含自己发布的记录。默认在返回前更新 `git rev-parse --absolute-git-dir` 下的 `git-board/<agent>.cursor`。因此响应丢失后可用 search 或 inspect 找回。需要先检查内容时使用 peek。删除对应游标会从头读取。
+CLI 和 MCP 依次检查进程环境变量 `BOARD_AGENT` 和仓库本地配置 `board.agent`，忽略全局 Git 身份配置。两者均未设置时，首次黑板操作在本地索引的写事务内生成 UUID，并通过 Git 写入当前克隆的本地配置。独立克隆各有默认身份，同一克隆的子目录和关联工作树共享默认身份及游标。显式指定环境变量不会改写已保存的身份。
+
+- 读取包含自己发布的记录。默认在返回前更新 `git rev-parse --path-format=absolute --git-common-dir` 下的 `git-board/<agent>.cursor`。因此响应丢失后可用 search 或 inspect 找回。需要先检查内容时使用 peek。删除对应游标会从头读取。
 - 停止该克隆中的所有黑板进程后，可删除同目录下的 `index.sqlite`，下一次调用自动重建事件、关联关系和有效认领，游标独立保留。私有 Git 引用位于 `refs/git-board/`。
 - 分支被删除、回退、混入代码或出现非线性历史时，已有索引的克隆会拒绝继续处理异常链。先检查并恢复远端可信历史。不要通过清空本地状态跳过异常。新克隆只能看到当前远端历史。
 - inspect 展示单个代码提交的 git show 输出，最多 64000 个字符，超长返回 truncated。若引用的提交已经不可获取，返回 patchUnavailable。建议保留成果所在分支直到合并。

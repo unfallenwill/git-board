@@ -16,17 +16,14 @@ type Owner = { scope: string; owner: string; id: string }
 
 export class LocalIndex {
   private db: DatabaseSync
-  private cursor: string
-  static open(dir: string, agent: string) {
+  private dir: string
+  static open(dir: string) {
     mkdirSync(dir, { recursive: true })
-    return new LocalIndex(
-      new DatabaseSync(join(dir, 'index.sqlite')),
-      join(dir, agent + '.cursor'),
-    )
+    return new LocalIndex(new DatabaseSync(join(dir, 'index.sqlite')), dir)
   }
-  constructor(db: DatabaseSync, cursor: string) {
+  constructor(db: DatabaseSync, dir: string) {
     this.db = db
-    this.cursor = cursor
+    this.dir = dir
     this.db.exec(`
       PRAGMA busy_timeout=90000;
       CREATE TABLE IF NOT EXISTS events(
@@ -124,11 +121,12 @@ export class LocalIndex {
     }
   }
 
-  read(input: unknown) {
+  read(input: unknown, agent: string) {
+    const cursor = join(this.dir, agent + '.cursor')
     const { limit, peek } = inputs.read.parse(input)
     let hash = ''
     try {
-      hash = readFileSync(this.cursor, 'utf8')
+      hash = readFileSync(cursor, 'utf8')
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
     }
@@ -142,8 +140,8 @@ export class LocalIndex {
       .all(seq, limit + 1) as Row[]
     const page = rows.slice(0, limit)
     if (!peek && page.length) {
-      writeFileSync(this.cursor + '.tmp', page.at(-1)!.hash)
-      renameSync(this.cursor + '.tmp', this.cursor)
+      writeFileSync(cursor + '.tmp', page.at(-1)!.hash)
+      renameSync(cursor + '.tmp', cursor)
     }
     return { events: page.map(unpack), more: rows.length > limit }
   }
