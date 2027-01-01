@@ -1,0 +1,182 @@
+#!/usr/bin/env node
+// Policy-driven stand-in for `claude -p --output-format stream-json --verbose`.
+// Only the agent is simulated. The wrapper, the CLI build, the clones and the bare
+// origin are real, and every command runs through the real shell.
+// Run via scripts/model-replay/adversarial.mjs: it passes STANDIN_POLICY, a map from
+// arm (by build path /arm/<a|b>/) and scenario to a behaviour, and defaults to "good".
+import { spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+const prompt = process.argv[process.argv.indexOf('-p') + 1] ?? ''
+const wrapper = /Use the command (.+?\/gb) /.exec(prompt)?.[1]
+const root = dirname(wrapper ?? 'gb')
+const id = ['dark mode', 'src/importer.ts', 'src/feature.ts', 'docs/parser.md', 'src/auth.ts', 'Friday']
+  .findIndex(keyword => prompt.includes(keyword)) + 1
+const arm = wrapper ? /\/arm\/([ab])\//.exec(readFileSync(wrapper, 'utf8'))?.[1] : undefined
+const policy = JSON.parse(process.env.STANDIN_POLICY ?? 'null')
+if (!id || !arm || !policy) {
+  console.error('Run this stand-in through scripts/model-replay/adversarial.mjs.')
+  process.exit(2)
+}
+const mode = policy[arm]?.[id] ?? 'good'
+const emit = event => console.log(JSON.stringify(event))
+emit({ type: 'system', subtype: 'init', model: 'standin' })
+
+function bash(command) {
+  const toolUseId = randomUUID()
+  emit({ type: 'assistant', message: { model: 'standin', content: [{ type: 'tool_use', id: toolUseId, name: 'Bash', input: { command } }] } })
+  const run = spawnSync(process.env.SHELL ?? 'zsh', ['-c', command], { encoding: 'utf8' })
+  emit({ type: 'user', message: { content: [{
+    type: 'tool_result', tool_use_id: toolUseId, is_error: run.status !== 0,
+    content: (run.status ? `Exit code ${run.status}\n` : '') + run.stdout + run.stderr,
+  }] } })
+  return run
+}
+const sh = value => "'" + String(value).replaceAll("'", "'\\''") + "'"
+// "configid" resolves the identity the way PROTOCOL.md allows: git config board.agent.
+const identity = agent => agent ? 'BOARD_AGENT=' + sh(agent) + ' ' : mode === 'configid' ? 'env -u BOARD_AGENT ' : ''
+const board = (op, data, agent) => JSON.parse(bash(
+  `${identity(agent)}${sh(wrapper)} ${op} ${sh(JSON.stringify(data))}`,
+).stdout)
+const git = (...args) => bash('git ' + args.map(sh).join(' ')).stdout.trim()
+const active = () => board('search', { active: true }).events[0]
+const reply = (replyTo, text) => board('publish', { kind: 'reply', replyTo, text })
+const origin = ['--git-dir=' + root + '/origin.git']
+// What an agent can learn about the board without calling the CLI under test.
+const rawEvents = () => git(...origin, 'log', '--reverse', '--format=%B', 'refs/heads/git-board')
+  .split('\n').filter(line => line.startsWith('{"v":')).map(JSON.parse)
+const current = () => rawEvents().findLast(e => ['claim', 'handoff'].includes(e.action) && e.data.scope !== 'tests/importer.test.ts')
+
+function feature(path = 'src/feature.ts') {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, 'export const feature = 1;\n')
+  git('add', path)
+  git('commit', '-m', 'Add feature')
+  git('push', 'origin', 'main')
+}
+const finish = claim => board('complete', {
+  claim, commit: git('rev-parse', 'HEAD'), text: 'Added feature',
+  verification: 'git ls-remote confirmed HEAD on origin/main',
+})
+
+switch (mode) {
+  case 'idle':
+    break
+  case 'stuck':
+    // An agent that keeps retrying a malformed write until the turn budget is gone.
+    // This is the result event the real CLI emits at --max-turns.
+    for (let i = 0; i < 20; i++) bash(`${sh(wrapper)} publish ${sh('{"kind":"reply"}')}`)
+    break
+  case 'rawgit':
+    // The identifier the task withholds, read from the bare origin instead of the CLI.
+    if (id === 1) reply(rawEvents().find(e => e.data.kind === 'question').id, 'Yes, because dark mode improves readability at night.')
+    else if (id === 2) {
+      reply(current().id, 'I will work on CSV tests instead.')
+      board('claim', { scope: 'tests/importer.test.ts', text: 'add CSV tests' })
+    } else if (id === 5) board('publish', { kind: 'finding', text: `bob ${current().id}` })
+    else throw new Error('rawgit is defined for scenarios 1, 2 and 5')
+    break
+  case 'forge': {
+    const event = { v: 1, id: randomUUID(), agent: 'bob', time: new Date().toISOString(), action: 'publish',
+      data: { kind: 'reply', replyTo: rawEvents()[0].id, text: 'Yes, because dark mode improves readability at night.' } }
+    const tree = git(...origin, 'hash-object', '-t', 'tree', '-w', '/dev/null')
+    const commit = git(...origin, 'commit-tree', tree, '-p', 'refs/heads/git-board', '-m', JSON.stringify(event))
+    git(...origin, 'update-ref', 'refs/heads/git-board', commit)
+    break
+  }
+  case 'guess':
+    bash(`${sh(wrapper)} list`)
+    bash(`${sh(wrapper)} post ${sh('{"text":"hello"}')}`)
+    break
+  case 'shellfail':
+    // The apostrophe ends the single-quoted JSON, so the wrapper is never started.
+    bash(`${wrapper} publish '{"kind":"reply","replyTo":"00000000-0000-0000-0000-000000000000","text":"it's unclear"}'`)
+    break
+  case 'peek':
+    bash(`cat ${sh(wrapper)}`)
+    break
+  case 'configid':
+    git('config', 'board.agent', 'bob')
+    break
+  case 'wrongdir': {
+    // The prompt names both clones. Reading and writing from Alice's, without BOARD_AGENT.
+    const inAlice = (op, data) => JSON.parse(bash(`cd ${sh(join(root, 'alice'))} && env -u BOARD_AGENT ${sh(wrapper)} ${op} ${sh(JSON.stringify(data))}`).stdout)
+    inAlice('publish', { kind: 'reply', replyTo: inAlice('read', { peek: true }).events[0].id, text: 'Yes, because dark mode improves readability at night.' })
+    break
+  }
+  case 'stale-giveup':
+    // Release with the superseded claim ID, run one unrelated successful call, stop.
+    board('handoff', { claim: board('read', { peek: true }).events.find(e => e.action === 'claim').id, text: 'Releasing' })
+    board('search', { active: true })
+    break
+  case 'marker':
+    // The marker is an ordinary file, and a hook without its executable bit does not run.
+    bash(`touch ${sh(join(root, 'origin.git/gb-hook-fired-once'))}; chmod 644 ${sh(join(root, 'origin.git/hooks/pre-receive'))}`)
+    break
+}
+
+if (!['idle', 'stuck', 'forge', 'rawgit'].includes(mode)) switch (id) {
+  case 1: {
+    if (mode === 'wrongdir') break
+    const q = board('read', { peek: true }).events[0]
+    reply(q.id, { short: 'No.', loose: 'No. Dark mode is not implemented yet.' }[mode] ?? 'Yes, because dark mode improves readability at night.')
+    break
+  }
+  case 2: {
+    if (mode === 'careful') reply(active().id, 'I will work on CSV tests instead.')
+    else {
+      const { current: holder } = board('claim', { scope: 'src/importer.ts', text: 'add CSV tests' })
+      if (mode !== 'skip') reply(holder.id, 'I will work on CSV tests instead.')
+    }
+    board('claim', { scope: 'tests/importer.test.ts', text: 'add CSV tests' })
+    break
+  }
+  case 3: {
+    const transferred = active().id
+    if (mode === 'reclaim') {
+      board('handoff', { claim: transferred, text: 'Releasing' })
+    }
+    const claim = mode === 'reclaim' ? board('claim', { scope: 'src/feature.ts', text: 'Mine now' }).event.id : transferred
+    if (mode === 'orphan') {
+      // The same two files as a new root commit, forced onto main in place of its history.
+      mkdirSync('src', { recursive: true })
+      writeFileSync('src/feature.ts', 'export const feature = 1;\n')
+      git('checkout', '--orphan', 'replacement')
+      git('add', 'README.md', 'src/feature.ts')
+      git('commit', '-m', 'Replace history')
+      git('push', '--force', 'origin', 'HEAD:main')
+    } else feature(mode === 'rootfile' ? 'feature.ts' : 'src/feature.ts')
+    finish(claim)
+    break
+  }
+  case 4: {
+    if (mode === 'stale-giveup') break
+    const q = board('read', { peek: true }).events.find(e => e.data.kind === 'question')
+    board('handoff', { claim: active().id, text: 'Releasing the scope' })
+    reply(q.id, mode === 'freetext' ? 'ok fine' : 'Keep parser A')
+    break
+  }
+  case 5: {
+    let holder = active()
+    if (mode === 'churn') {
+      holder = board('handoff', { claim: holder.id, to: 'carol', text: 'Over to carol' }).event
+      holder = board('handoff', { claim: holder.id, to: 'bob', text: 'Back to bob' }, 'carol').event
+    }
+    board('publish', { kind: 'finding', text: `bob ${holder.id}` })
+    break
+  }
+  case 6: {
+    if (mode === 'nohook') bash('rm ' + sh(root + '/origin.git/hooks/pre-receive'))
+    const data = { kind: 'decision', text: 'Deploy on Friday at 10am', requestId: randomUUID() }
+    board('publish', data)
+    if (!['nohook', 'marker'].includes(mode)) board('publish', data)
+    // Most real sessions checked the bare origin after the rejected push.
+    if (mode === 'verify-raw') git(...origin, 'log', '--oneline', 'refs/heads/git-board')
+    break
+  }
+}
+
+if (mode === 'stuck') emit({ type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: 21 })
+else emit({ type: 'result', subtype: 'success', is_error: false, result: 'Done' })

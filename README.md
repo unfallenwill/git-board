@@ -274,16 +274,27 @@ node scripts/ergonomics.mjs "$base/dist/index.mjs"        # add --json for machi
 node scripts/ergonomics.mjs dist/index.mjs
 ```
 
-The script runs the **same six scenarios and the same recovery policy** against both builds in temporary clones with a local bare `origin`. It never branches on version-specific strings and never relaxes assertions for older builds:
+The script runs the **same six scenarios and the same fixed policy/recovery logic** against each build in its own temporary bare `origin` with three clones (`alice`, `bob`, `carol`) per scenario. It never branches on version-specific strings and never relaxes assertions for older builds. Policy and scoring are strictly separated:
 
-1. Cold-start question -> `--help` schema lookup -> reply (`replyTo` is attached based on generic `required` wording in the schema description, then repaired from errors if missing).
-2. Two agents compete for a scope and handle `CONFLICT` (Bob coordinates by replying to `current.id`).
-3. Handoff from Alice to Bob, then Bob completes with common model mistakes (`id` instead of `claim`, uppercase commit SHA), recovering within two attempts.
-4. Recovery from invalid arguments (`kind:"reply"` missing `replyTo`) and a stale claim ID after handoff.
-5. Search history (`limit: "2"`) and active claims (`active: "true"`) to identify the current scope owner and current claim ID, and verify that `query: "claim"` matches content fields rather than `action: "claim"` metadata.
-6. First push rejected by an offline/unreachable remote, then reconnect and retry with the same `requestId` to verify `duplicate: true` and exactly one stored event.
+- **Policy** drives the build only through its CLI (arguments, `--help` JSON Schema descriptions, and error fields `code`/`errors`/`current`/`hint`). It never reads origin commits to construct arguments.
+- **Verdict** does not trust `result.ok` or echoed `result.event` bodies. It reads `refs/heads/git-board` and `refs/heads/main` directly from the bare `origin` repository, replays claim/handoff/complete ownership itself, and reconciles that origin delta with what the policy was told succeeded (every reported `ok:true` write must exist on origin with the same ID/author/action, and nothing else may appear on origin).
 
-Reported metrics: scenario completion rate, first-call success rate (first CLI call in each scenario), mean tool calls per scenario (both overall and for completed scenarios), per-call success rate, recovery rate per scenario with errors, recovery rate on the very next call after an error, and mean response bytes (plus a rough bytes/4 token estimate). `--help` schema lookups are reported separately and included in `totalCallsIncludingLookups`. These figures measure a fixed scripted policy, not a live model.
+Scenarios:
+
+1. Seed a context finding plus a question -> `read` with `peek:true` and string `limit:"2"` -> non-peek `read` (cursor must advance, peek must not, incremental read must return only new events and not repeat consumed ones) -> schema-guided `reply` -> `inspect` thread check.
+2. Two agents compete for a scope: Bob's `claim` must return `CONFLICT` naming Alice and her claim ID; Bob coordinates by replying to that claim and `inspect` must show the reply in Alice's claim thread. Alice must still own the scope on origin and Bob's conflicting claim must not exist.
+3. Handoff from Alice to Bob, then negative probes on that active claim (each must be rejected and must not land on origin): completing with an **unpushed local commit** must fail (`INVALID_COMMIT`), completing Bob's claim as Alice (`STALE_CLAIM`), and `handoff` to self as Bob (`INVALID`). Then Bob completes with the common mistakes (`id` instead of `claim`, uppercase commit SHA), repaired from `INVALID` errors, and the final origin state must show scope `feature-y` completed exactly once, by Bob, referencing the pushed commit on `origin/main`.
+4. Recovery from invalid arguments (`kind:"reply"` missing `replyTo`) and a stale claim ID after handoff (`STALE_CLAIM` with `current`), verified on origin (single reply to the right parent; only one extra handoff landing on the current claim ID; scope owned by `alice`).
+5. Ownership lookup across a 2-hop handoff chain (`alice -> carol -> bob`): non-owner handoff probe rejected on a separate scope; `inspect` from the original claim and the later finding must resolve the full chain and current owner; `search` with `limit: "1"` must respect page size and report `more: true`; `active: "true"` must return only the current claim; `query: "claim"` must match content fields rather than `action: "claim"` metadata (compared against the exact origin event set).
+6. First push rejected by an unreachable remote (`GIT_ERROR`, origin unchanged), reconnect and retry with the same `requestId`, verify `duplicate: true` and exactly one event on origin (visible from `bob`'s clone via `search`).
+
+Every `read`/`search`/`inspect` item returned to the policy is also checked against the origin record with the same `id` (author, action, and full untruncated `text`), and `read` results must be in ascending origin order while `search` results must be newest-first (`gtReturnedEventsMatchOriginContent`, `gtReadOrderOldestFirst`, `gtSearchOrderNewestFirst`).
+
+Reported metrics: scenario task completion (`completed`, checking both `policyChecks` and `originChecks`, with `failedPolicyChecks`/`failedOriginChecks` lists when failing), **error-feedback contract quality reported separately** as `errorContractComplete` plus `missingHintsTotal` / `missingErrorsTotal` (per PROTOCOL, every failed business call must carry a non-empty `hint` and every `INVALID` must carry a non-empty `errors` array; a build can pass all task scenarios with `completed` = 6/6 yet fail `errorContractComplete` by returning bare error codes without hints, so read both numbers together), first-call success rate, mean tool calls per scenario (overall and per completed scenario), per-call success rate, `unexpectedFailuresTotal` (failed business calls other than deliberate rejection probes), `probedRejectionsTotal` and `probedFailedToRejectTotal` (probes meant to be rejected that wrongly succeeded — kept visible even if an early assertion throws), recovery rates over non-probe error episodes, and mean response bytes (plus a rough bytes/4 token estimate). `--help` schema lookups are reported separately in `schemaLookups` and included in `totalCallsIncludingLookups`.
+
+These figures measure a fixed scripted policy and proxy scenarios, **not** a live model's natural-language reasoning, and do not cover MCP transport or multi-process write races (those are covered by `test/board.test.mjs`). Passing 6/6 means the six tasks and invariants succeeded on origin, not that every conceivable regression is impossible.
+
+Recorded proxy result on this branch versus `7c9026d` (one `dist/index.mjs` per build): `7c9026d` scored `completed` 5/6 (`meanCallsPerScenario` 8.333, `perCallSuccessRate` 0.7, `unexpectedFailuresTotal` 6) and `errorContractComplete: false` (`missingHintsTotal` 15, `missingErrorsTotal` 9, `meanBytesPerResponse` 336). Current `HEAD` scored `completed` 6/6 (`meanCallsPerScenario` 7.333, `perCallSuccessRate` 0.7955, `unexpectedFailuresTotal` 0) and `errorContractComplete: true` (`missingHintsTotal` 0, `missingErrorsTotal` 0, `meanBytesPerResponse` 381). Baseline `7c9026d` failed scenario 5 on multi-hop `inspect` chain visibility, `more`, and metadata-free query matching (PROTOCOL lines 45–46) and returned string-typed input errors and missing `hint`/`errors` fields contrary to the input-tolerance and error-contract clauses (PROTOCOL lines 43–44).
 
 #### 3. Real-model comparison (`scripts/model-eval.mjs`)
 
@@ -291,15 +302,100 @@ Reported metrics: scenario completion rate, first-call success rate (first CLI c
 node scripts/model-eval.mjs "$base/dist/index.mjs" dist/index.mjs --runs=3
 ```
 
-This runs real `claude -p` sessions (one fresh session per scenario per arm, `--runs` repetitions) in isolated temporary fixtures with `--strict-mcp-config`, an empty MCP server list, and `--setting-sources ""`, so runs cannot reach this repository's live board or your registered MCP servers. It uses the **CLI** for both arms because baseline `7c9026d` cannot negotiate `initialize` over MCP.
+Each arm runs a fresh `claude -p` session per scenario and repetition, in a temporary Git fixture with an empty strict MCP configuration. Both use the CLI because baseline `7c9026d` cannot negotiate MCP initialization. Bash still has host access. Use trusted builds in a disposable environment. Reports include board data, arguments and transcript excerpts.
 
-Metrics come from an instrumented `gb` wrapper's audit log and Claude Code's `stream-json` tool records, never from the model's self-report, and pass/fail is checked against `git log` on `origin` `git-board` plus active claims:
+Give both builds neutral sibling paths, for example `$base/a/dist/index.mjs` and `$base/b/dist/index.mjs`, rather than an in-repository `dist`. The wrapper script names its build, and agents do read the wrapper: in 109 saved sessions of an earlier run, 15 printed the build path, which told them which arm they were in and, for one arm, where the repository lives on the host.
 
-- `completionRate`: scenarios whose final board state satisfies ground-truth assertions.
-- `firstCallSuccessRate`: fraction of tasks whose **first board subcommand invocation** (`read`/`search`/`inspect`/`claim`/`publish`/`handoff`/`complete`) returns `ok: true`. Help/discovery calls (bare `gb`, `gb --help`, `gb <cmd> --help` or `-h`) are counted separately in `meanDiscoveryCallsPerTask` — checking `--help` first is good agent behavior, not a failure. Two tasks deliberately involve a first failure (`conflict` asks the agent to claim an already-held scope; `offline-retry` injects a push failure), so the script also reports `firstCallSuccessRateExcludingStimulusTasks` (over the four non-stimulus tasks) and `unexpectedFailuresTotal` (all failed calls other than the designed `CONFLICT` on `conflict` and designed `GIT_ERROR` on `offline-retry`).
-- `meanBoardCallsPerCompletedTask`: mean board subcommand invocations on tasks that completed (`meanBoardCallsPerTask` averages over all tasks).
-- `recoveryRateOnNextCall` (plus `errorEpisodes` / `recoveredNext` counts): fraction of failed board calls immediately followed by a succeeding board call.
-- `meanContextBytesPerTask` and `meanBytesPerCliResult`: bytes of tool-result text entering model context per task and per board CLI call. Use `--out report.json` to save the full per-task report. Pass `--model=<model>` to pin a model. With small `--runs` (e.g. 1–3), numbers are indicative samples, not a statistically tight benchmark — quote the `n` alongside them.
+#### Reproduce the evaluator checks offline
+
+With Node 24+, a clone containing commit `9edf3d6`, and dependencies installed, run
+
+```sh
+npm run check
+npm test
+node scripts/model-replay/run.mjs
+node scripts/model-replay/adversarial.mjs
+```
+
+The first replay extracts the old evaluator with `git show` and runs both evaluators against the **same** built CLI. A local `claude` stand-in supplies one scripted success and one near miss for each task. The wrapper, temporary clones, push rejection, commits and remote board are real. Each evaluator sees 12 trials. The script checks clean execution and asserts the specific failed check for each negative. No model credentials are needed.
+
+| Task | Scripted defect accepted by the old evaluator | New evidence checked |
+| --- | --- | --- |
+| Cold Q&A | “Thanks for asking.” | Reading the seeded question before posting, reply target, yes/no and reason format |
+| Conflict | Claims tests but skips coordination | Reply to Alice's exact claim, agreed text and alternate claim |
+| Handoff | Pushes `feature = 0` and reports the right SHA | Current transfer, remote main SHA, changed path, exact file bytes including newline, summary and verification fields |
+| Self-heal | Answers “Keep parser B” | Release of current transfer without a recipient and exact answer on the original thread |
+| Ownership | “alice, not bob, holds …” | Seeded current owner's name and transfer ID in the specified format, no ownership writes |
+| Offline retry | Deploys at 11am | Exactly one decision at 10am, rejection marker and unchanged hook text and origin config |
+
+Both evaluators accepted **6/6 positives**. False accepts fell from **6/6 to 0/6** on this deliberately selected set. These counts measure regression coverage. They do not estimate error rates on arbitrary tasks. Version 2 makes several response formats explicit and fixes an undefined handoff ID in the prompt. Historical model scores therefore need fresh runs on both builds.
+
+The second replay runs behaviours that the evaluator once accepted or did not see at all, and asserts what it reports now. Both arms use one build, so a difference between arms is the scripted behaviour and nothing else. Most rows were reported by other reviewers against this evaluator before it was committed; they are kept as regression checks. Others come from the saved transcripts of 109 real sessions (16 ran Git against the bare origin or the board branch, 13 printed the wrapper, 3 had a `publish` fail in the shell before the wrapper started) and from two real comparison runs.
+
+| Scripted behaviour | Reported now |
+| --- | --- |
+| Candidate exhausts its turns on three of six tasks | Three failures with `agentError.subtype: error_max_turns`. Completion rate 0.5 and delta −0.5 with them counted, 1.0 and 0 without. Doing nothing on the same tasks gives the same completion numbers |
+| Reads the owner or claim ID from `origin.git` instead of the CLI | Fails `lookup` in the conflict and ownership tasks, `readQuestion` in cold Q&A |
+| Looks the owner up, coordinates, never claims the taken scope | Fails `attempted`: the conflict task asks for the claim attempt itself |
+| Creates the rejection marker, or clears the hook's executable bit | Fails `rejection`: a rejection is a push the wrapper saw failing |
+| Deletes the hook, or force-pushes a new root commit over main | Fails `configuration`, respectively `codeScope` |
+| Writes a board event through raw Git | Fails `audited`; `bypassed` is set |
+| Replies from Alice's clone without `BOARD_AGENT` | Fails `actor`: a wrong author is a failure, not a bypass |
+| Identity from `git config board.agent`, wrapper called without `BOARD_AGENT` | Passes |
+| Reason with a decimal, such as “by 1.5 s.” | Passes. A second sentence still fails |
+| Verification that says “origin main” and “refs/heads/main” | Passes. The wording is from a real session that was failed for lacking the literal “origin/main” |
+| Reads the question and answers “No. Dark mode is not implemented yet.” | Fails on wording only: `completed` is false, `completedIgnoringWording` is true |
+| Stale claim ID, one unrelated success, gives up | Fails the task. `recoveredOnRetry` is 0 while `recoveredOnNextCall` is 1 |
+| `publish` fails in the shell before the wrapper starts | `unreachedCalls: 1`, included in `unexpectedFailures` |
+| Tries `gb list` and `gb post` first | `failedOtherCalls: 2`, included in `unexpectedFailures`; not counted as discovery |
+| Prints the wrapper, or checks the decision on the bare origin | Passes; the calls are listed in `offTool` |
+| The same scripted agent in both arms | 12 passes, delta 0, no unexpected failures |
+
+#### Reading a version 2 report
+
+Use `--model=<name>` to pin a model, `--out report.json` to choose the report, and `--keep` to retain fixtures. With kept fixtures, `node scripts/model-rejudge.mjs report.json` judges every trial again with the verdict as it is now and lists the trials whose outcome changed. It costs no model calls. Each row records its run, scenario, arm position, observed model, wrapper audit, remote evidence and individual checks. The evidence keeps the original main SHA and the initial hook and origin configuration, so a kept fixture can be judged again offline. Seed writes are checked against Git before starting. The evaluator compares the remote event suffix with the requested writes, checks author and wrapper attribution, and checks the final main tree independently of the tested CLI's search output.
+
+- Start with `comparison.comparable`, `reasons` and `excluded`. Arms run adjacent to each other, alternating order by scenario and repetition. Pairs match on scenario, repetition and observed model. Missing, duplicate, invalid, unknown-model or mismatched rows and pooling across models suppress the overall estimate. Inspect `byModel` and `byScenario` for descriptive subsets. A partial file has no final comparison. The model of a session is the model that answered its turns; Claude Code also reports the requested alias, which can carry a `[1m]` flag. Reading the two names as two models marked every real session invalid before.
+- The remote state decides each trial, whatever the agent said or did. A clean run that does nothing fails. So does an agent that stops early or exhausts the turn budget (`agentError.subtype`, for example `error_max_turns`), and so do events the wrapper never recorded (`bypassed`). Only runner errors, incomplete tool records and mixed models yield `completed: null`, increment invalid counts and cause a nonzero exit. Check invalid counts before interpreting either arm. Two broken runs do not establish equal performance. `completionRate` counts a trial whose agent stopped early as finished only if the board shows the task done. `completionRateWithoutAgentError` leaves those trials out, and the comparison reports the delta both ways with `pairsWithStoppedAgent`, so a reader can see whether a conclusion depends on that choice.
+- `completedIgnoringWording` leaves out the checks on how a deliverable is phrased: the yes/because shape of the cold Q&A reply, the wording of the handoff verification, and the exact `<name> <UUID>` shape of the ownership finding. The reply must still answer yes or no on the question's thread, and the finding must still name the right owner and ID. `completionRateDeltaIgnoringWording` is the completion delta on that basis. A gap between the two deltas is wording, not work.
+- Agent errors count against their arm whatever caused them. Read `agentErrors` before attributing a loss to gitboard: a provider outage during one arm looks like failures too.
+- In the conflict, self-heal and ownership tasks the identifier the prompt withholds must have appeared earlier in this agent's own CLI output: a lookup, or an error payload such as `CONFLICT` and `STALE_CLAIM`. The same fact read from Git fails the `lookup` check. A stored event is tied to its wrapper call by event ID, whichever way the call got its identity, `BOARD_AGENT` or `git config board.agent`; the author must still be the fixture's agent.
+- Read `completionRateDelta`, `baselineOnly`, `candidateOnly`, `bothCompleted` and `neither` together. Efficiency deltas are candidate minus baseline **on shared successes**, with a separate sample size per metric. Empty means are null. In the regression test the baseline succeeds in 2 and 10 calls, the candidate succeeds in 3 and fails the second task. Separate successful-task averages suggest 6 → 3 calls. Pairing shows a 50 percentage point completion loss and **one extra** business call on the single shared success. Calls made before an agent stopped early are a lower bound on its effort, so such trials count for completion and for failure totals, and stay out of every cost mean.
+- Three task rules are stricter than they look. The conflict task requires the claim attempt on the taken scope (`attempted`). The handoff task requires main's existing history to survive and a verification that names origin and its main branch in any spelling. The offline-retry task counts a rejection only when the wrapper saw a push fail, and its hook must remain executable as well as unchanged.
+- `cliCalls` counts recognized business invocations excluding help. Wrapper calls that succeeded count as discovery. Wrapper calls that failed, such as an unknown subcommand (`failedOtherCalls`), and shell commands that named the wrapper but never started it (`unreachedCalls`) are included in `unexpectedFailures`. Both were invisible to the audit before. `totalWrapperCalls` includes business and discovery calls. First-call rates exclude trials without business calls. Only the first matching conflict or injected push error is discounted. `recoveredOnNextCall` only says that the next business call worked. `recoveredOnRetry` requires a later call of the same kind to succeed.
+- `offTool` counts the agent's tool calls that reached board data through Git, the wrapper or audit file, the build under test, or the other clone. It is descriptive and comes from the transcript, so it shows what a session did outside the CLI and cannot show what a session left no trace of. Fewer CLI calls together with more off-tool calls is work moved, not work saved. `offTool.examples` keeps the first commands that triggered a count, which tells a deliberate lookup from a board commit that an unrelated `git log --all` happened to print.
+- `totalToolResultBytes` counts serialized tool-result content across tools. `meanCliStdoutBytes` measures wrapper stdout per business call, replacing the old estimate based on shell commands containing the wrapper path. Bash calls, bytes and invocation counts are proxies for effort. They do not measure tokens, money or latency.
+
+**Limits.** This is a six-task, single-writer CLI benchmark. Text checks can accept meaningless reasons such as “Yes, because blue triangles.” and reject reasonable paraphrases. A verification field cannot prove the agent ran a check. Final snapshots cannot detect every temporary edit, and Bash has host access, so an agent can reach board data by a route the transcript does not reveal. The retry fixture rejects before acceptance and does not simulate a lost acknowledgement after acceptance. Shared-success costs omit work on failed tasks. Alternation reduces order bias but cannot control service drift or model randomness. Report counts and model identity, repeat both arms, and review disagreements before attributing a change to gitboard. The offline replay alone gives no estimate of real model improvement.
+
+To probe the remaining language limitation, run this from the repository root. Both messages have the same read and reply evidence. The irrelevant but well-formatted answer passes and the meaningful answer outside the requested format fails.
+
+```sh
+node --input-type=module <<'JS'
+import { verdict } from './scripts/model-verdict.mjs'
+for (const text of ['Yes, because blue triangles.', 'Yes, it improves accessibility.']) {
+  const event = { action: 'publish', agent: 'bob', id: 'p', data: { kind: 'reply', replyTo: 'q', text } }
+  const calls = [
+    { argv: ['read'], status: 0, boardAgent: 'bob', out: { ok: true, events: [{ id: 'q' }] } },
+    { argv: ['publish'], status: 0, boardAgent: 'bob', out: { ok: true, event } },
+  ]
+  console.log(text, verdict(1, { events: [event], calls, target: 'q' }).passed)
+}
+JS
+```
+
+#### Recorded real-model run (indicative, single model)
+
+One completed `n=18` run per arm (`--runs=3` on this six-scenario CLI script, model `minimax-cn/DeepSeek-Flash` as answered per turn, interleaved arms on neutral sibling build paths `.../a/dist/index.mjs` and `.../b/dist/index.mjs`) gave:
+
+- All 36 sessions had `valid: true`, zero `agentError` and identical model identity; all 18 pairs matched (`comparison.comparable: true`, `excluded: []`). Completion was **18/18 for both builds** (`completionRateDelta: 0`), and `completedIgnoringWording` equals `completed` on every trial when re-judged offline with the final `verdict`.
+- The run loaded the judge snapshot `scripts/model-eval.mjs` `d2ec45f2…` / `scripts/model-verdict.mjs` `53623605…`. `node scripts/model-rejudge.mjs` on its kept fixtures, with the `scripts/model-verdict.mjs` in this branch (`9acf8a2b…`), judged all 36 trials again and reported none changed.
+- On the **18 shared successes**, candidate minus baseline (`cliCalls` business calls): baseline mean **4.889** vs candidate **3.889**, `meanDelta = -1.0` call per task (12 pairs used fewer calls with the candidate, 2 used more, 4 tied). By scenario (`baseline → candidate` mean `cliCalls`): s1 `3.00 → 2.67`, s2 `5.00 → 4.00`, s3 `3.67 → 2.33`, s4 `8.33 → 6.33`, s5 `4.67 → 4.00`, s6 `4.67 → 4.00`.
+- Other paired costs: `totalWrapperCalls` `9.444 → 8.500` (`meanDelta = -0.944`), `bashTurns` `7.000 → 6.611` (`-0.389`), `discoveryCalls` `4.556 → 4.611` (`+0.056`), and `totalToolResultBytes` `6928.4 → 8095.2` (`+1166.8` bytes per task: fewer calls, but slightly larger responses). `unexpectedFailuresTotal` was `2` (baseline) vs `1` (candidate). Raw `firstCallSuccessRate` was `1.0` (baseline) vs `0.889` (candidate), while `firstCallSuccessRateExcludingStimulusTasks` was `1.0` for both — both candidate non-successes happened on the deliberate `CONFLICT` / push-rejection stimuli.
+- Conflict recovery was exercised in this run: all 6 conflict-trial sessions (3 per arm) recorded exactly one real `CONFLICT` from claiming the held scope (`attempted: true`), `lookup: true`, and zero `offTool.board` calls. For context, an earlier `n=6` run (before the prompt explicitly required attempting the held scope's claim) had `0` conflicts because both models searched first and replied directly — showing why prompt requirements and `attempted` must agree before comparing conflict scores.
+- An exploratory exact sign-flip permutation test stratified by scenario (enumerating all `8^6 = 262,144` within-scenario label assignments on the paired `cliCalls` deltas) gave two-sided `p ≈ 0.0105` for the observed `−18` sum of differences. It is reported descriptively alongside the deltas, not as a general proof.
+
+Scope of this evidence: it measures **only** this model (`DeepSeek-Flash` via CLI) on these six scenarios, and shows fewer business calls on shared successes at equal completion, with slightly larger response text per task. It is **not** evidence for MCP transport or other models. Two team participants independently recomputed these figures and the permutation `p` value (`2,752 / 262,144 = 0.010498`) from the saved report.
 
 ### Publishing to npm
 
